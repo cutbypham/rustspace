@@ -831,8 +831,12 @@ mod windows_app {
             let (sender, receiver) = mpsc::channel();
             self.update_receiver = Some(receiver);
             self.update_status = Some("Checking GitHub for updates…".into());
+            let context = GUI_CONTEXT.get().cloned();
             std::thread::spawn(move || {
                 let _ = sender.send(check_and_start_update());
+                if let Some(context) = context {
+                    context.request_repaint();
+                }
             });
         }
 
@@ -1189,8 +1193,6 @@ mod windows_app {
             self.poll_update();
             if EXIT_REQUESTED.load(Ordering::Relaxed) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            } else {
-                ctx.request_repaint_after(Duration::from_secs(1));
             }
         }
     }
@@ -1315,6 +1317,7 @@ mod windows_app {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     union InputData {
         keyboard: KeyboardInput,
         #[cfg(target_pointer_width = "64")]
@@ -1324,6 +1327,7 @@ mod windows_app {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Input {
         kind: Dword,
         data: InputData,
@@ -1378,35 +1382,39 @@ mod windows_app {
         }
     }
 
-    fn modifier_keys(modifiers: Modifiers) -> Vec<u32> {
-        let mut keys = Vec::new();
+    const MAX_INPUT_EVENTS: usize = 5;
+
+    fn modifier_keys(modifiers: Modifiers, keys: &mut [u32; 4]) -> usize {
+        let mut count = 0;
         if modifiers.ctrl {
-            keys.push(0x11);
+            keys[count] = 0x11;
+            count += 1;
         }
         if modifiers.alt {
-            keys.push(0x12);
+            keys[count] = 0x12;
+            count += 1;
         }
         if modifiers.shift {
-            keys.push(0x10);
+            keys[count] = 0x10;
+            count += 1;
         }
         if modifiers.win {
-            keys.push(0x5b);
+            keys[count] = 0x5b;
+            count += 1;
         }
-        keys
+        count
     }
 
     unsafe fn send_events(events: &[(u32, bool)]) {
-        let inputs: Vec<Input> = events
-            .iter()
-            .map(|(vk, up)| keyboard_input(*vk, *up))
-            .collect();
+        debug_assert!(events.len() <= MAX_INPUT_EVENTS);
+        let count = events.len().min(MAX_INPUT_EVENTS);
+        let mut inputs = [keyboard_input(0, false); MAX_INPUT_EVENTS];
+        for (input, (vk, up)) in inputs.iter_mut().zip(events.iter()).take(count) {
+            *input = keyboard_input(*vk, *up);
+        }
         // SAFETY: `inputs` contains valid Win32 INPUT layouts for this call.
         unsafe {
-            SendInput(
-                inputs.len() as Uint,
-                inputs.as_ptr(),
-                size_of::<Input>() as i32,
-            );
+            SendInput(count as Uint, inputs.as_ptr(), size_of::<Input>() as i32);
         }
     }
 
@@ -1417,26 +1425,28 @@ mod windows_app {
     }
 
     unsafe fn send_chord_down(binding: Binding) {
-        let mut events: Vec<(u32, bool)> = modifier_keys(binding.modifiers)
-            .into_iter()
-            .map(|vk| (vk, false))
-            .collect();
-        events.push((binding.output, false));
+        let mut modifiers = [0; 4];
+        let modifier_count = modifier_keys(binding.modifiers, &mut modifiers);
+        let mut events = [(0, false); MAX_INPUT_EVENTS];
+        for (event, vk) in events.iter_mut().zip(modifiers.iter()).take(modifier_count) {
+            *event = (*vk, false);
+        }
+        events[modifier_count] = (binding.output, false);
         unsafe {
-            send_events(&events);
+            send_events(&events[..=modifier_count]);
         }
     }
 
     unsafe fn send_chord_up(held: HeldOutput) {
-        let mut events = vec![(held.output, true)];
-        events.extend(
-            modifier_keys(held.modifiers)
-                .into_iter()
-                .rev()
-                .map(|vk| (vk, true)),
-        );
+        let mut modifiers = [0; 4];
+        let modifier_count = modifier_keys(held.modifiers, &mut modifiers);
+        let mut events = [(0, false); MAX_INPUT_EVENTS];
+        events[0] = (held.output, true);
+        for index in 0..modifier_count {
+            events[index + 1] = (modifiers[modifier_count - index - 1], true);
+        }
         unsafe {
-            send_events(&events);
+            send_events(&events[..=modifier_count]);
         }
     }
 
