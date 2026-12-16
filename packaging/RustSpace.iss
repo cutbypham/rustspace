@@ -1,6 +1,6 @@
 #define MyAppName "RustSpace"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+#define MyAppVersion "0.2.1"
 #endif
 #define MyAppPublisher "Cut By Pham"
 #define MyAppURL "https://github.com/cutbypham/rustspace"
@@ -22,6 +22,7 @@ ArchitecturesInstallIn64BitMode=x64
 CloseApplications=yes
 RestartApplications=no
 UninstallDisplayIcon={app}\rustspace.exe
+SetupIconFile=..\assets\rustspace.ico
 OutputDir=..\dist
 OutputBaseFilename=RustSpace-Setup-v{#MyAppVersion}
 VersionInfoCompany={#MyAppPublisher}
@@ -38,8 +39,8 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Source: "..\target\x86_64-pc-windows-msvc\release\rustspace.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\RustSpace"; Filename: "{app}\rustspace.exe"
-Name: "{autodesktop}\RustSpace"; Filename: "{app}\rustspace.exe"; Tasks: desktopicon
+Name: "{group}\RustSpace"; Filename: "{app}\rustspace.exe"; AppUserModelID: "CutByPham.RustSpace"
+Name: "{autodesktop}\RustSpace"; Filename: "{app}\rustspace.exe"; AppUserModelID: "CutByPham.RustSpace"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\rustspace.exe"; Description: "Launch RustSpace"; Flags: nowait postinstall skipifsilent

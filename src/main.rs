@@ -21,15 +21,18 @@ mod windows_app {
     use std::sync::{Arc, OnceLock, RwLock};
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
-        ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, POINT, WPARAM,
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HWND,
+        LPARAM, LRESULT, POINT, WPARAM,
     };
     use windows_sys::Win32::System::Registry::{
         HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
         RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
     };
+    use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
-        NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+        NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, SetCurrentProcessExplicitAppUserModelID,
+        Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -151,35 +154,75 @@ mod windows_app {
     }
 
     fn default_bindings() -> Vec<Binding> {
+        let win_ctrl = Modifiers {
+            ctrl: true,
+            win: true,
+            ..Modifiers::default()
+        };
         vec![
             Binding {
+                input: 0x41,
+                output: 0x31,
+                modifiers: win_ctrl,
+            },
+            Binding {
+                input: 0x53,
+                output: 0x32,
+                modifiers: win_ctrl,
+            },
+            Binding {
+                input: 0x44,
+                output: 0x33,
+                modifiers: win_ctrl,
+            },
+            Binding {
+                input: 0x46,
+                output: 0x34,
+                modifiers: win_ctrl,
+            },
+            Binding {
+                input: 0x51,
+                output: 0x35,
+                modifiers: win_ctrl,
+            },
+            Binding {
+                input: 0x57,
+                output: 0x36,
+                modifiers: win_ctrl,
+            },
+            Binding {
+                input: 0x45,
+                output: 0x37,
+                modifiers: win_ctrl,
+            },
+            Binding {
+                input: 0x52,
+                output: 0x38,
+                modifiers: win_ctrl,
+            },
+            Binding {
+                input: VK_INSERT,
+                output: VK_BACK,
+                modifiers: Modifiers::default(),
+            },
+            Binding {
+                input: 0x47,
+                output: VK_DELETE,
+                modifiers: Modifiers::default(),
+            },
+            Binding {
                 input: 0x48,
-                output: VK_PRIOR,
-                modifiers: Modifiers::default(),
-            },
-            Binding {
-                input: 0x55,
-                output: VK_HOME,
-                modifiers: Modifiers::default(),
-            },
-            Binding {
-                input: 0x49,
-                output: VK_UP,
-                modifiers: Modifiers::default(),
-            },
-            Binding {
-                input: 0x4f,
-                output: VK_END,
-                modifiers: Modifiers::default(),
-            },
-            Binding {
-                input: 0x4a,
                 output: VK_LEFT,
                 modifiers: Modifiers::default(),
             },
             Binding {
-                input: 0x4b,
+                input: 0x4a,
                 output: VK_DOWN,
+                modifiers: Modifiers::default(),
+            },
+            Binding {
+                input: 0x4b,
+                output: VK_UP,
                 modifiers: Modifiers::default(),
             },
             Binding {
@@ -188,13 +231,13 @@ mod windows_app {
                 modifiers: Modifiers::default(),
             },
             Binding {
-                input: 0x4e,
-                output: VK_NEXT,
+                input: 0x49,
+                output: VK_HOME,
                 modifiers: Modifiers::default(),
             },
             Binding {
-                input: 0x4d,
-                output: VK_DELETE,
+                input: 0x4f,
+                output: VK_END,
                 modifiers: Modifiers::default(),
             },
         ]
@@ -938,12 +981,13 @@ mod windows_app {
                     }
 
                     ui.add_space(4.0);
+                    let mapping_max_height = (ui.available_height() - 100.0).clamp(180.0, 420.0);
                     egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
+                        .auto_shrink([false, true])
                         .scroll_bar_visibility(
                             egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                         )
-                        .max_height(420.0)
+                        .max_height(mapping_max_height)
                         .show(ui, |ui| {
                             let row_width = ui.available_width();
                             let cell_gap = 6.0;
@@ -1654,6 +1698,34 @@ mod windows_app {
 
     struct HookGuard(Hhook);
 
+    struct InstanceMutex(HANDLE);
+
+    impl InstanceMutex {
+        fn acquire() -> Result<Option<Self>, String> {
+            let name: Vec<u16> = "Local\\RustSpace.SingleInstance\0".encode_utf16().collect();
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
+            if handle.is_null() {
+                return Err("Could not enforce the single-instance setting.".into());
+            }
+            // Read the result immediately after CreateMutexW so another API call cannot replace it.
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Ok(None);
+            }
+            Ok(Some(Self(handle)))
+        }
+    }
+
+    impl Drop for InstanceMutex {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
     impl Drop for HookGuard {
         fn drop(&mut self) {
             // SAFETY: this guard owns the hook and all hook state is confined to
@@ -1678,6 +1750,20 @@ mod windows_app {
     }
 
     pub fn run() -> Result<(), String> {
+        let app_user_model_id: Vec<u16> = "CutByPham.RustSpace\0".encode_utf16().collect();
+        // SAFETY: the app ID is a stable, null-terminated UTF-16 string.
+        unsafe {
+            SetCurrentProcessExplicitAppUserModelID(app_user_model_id.as_ptr());
+        }
+        let _instance_mutex = match InstanceMutex::acquire()? {
+            Some(mutex) => mutex,
+            None if std::env::args().any(|arg| arg == "--background") => return Ok(()),
+            None => {
+                return Err(
+                    "RustSpace is already running. Open it from the notification area.".into(),
+                );
+            }
+        };
         let (settings, mut notice) = load_settings();
         if let Err(error) = set_start_with_windows(settings.start_with_windows) {
             notice = Some(error);

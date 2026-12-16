@@ -10,15 +10,22 @@ The Windows app installs a global low-level keyboard hook and opens a settings w
 
 | Chord | Output |
 | --- | --- |
-| Space + H | Page Up |
-| Space + U | Home |
-| Space + I | Up |
-| Space + O | End |
-| Space + J | Left |
-| Space + K | Down |
+| Space + A | Win + Ctrl + 1 |
+| Space + S | Win + Ctrl + 2 |
+| Space + D | Win + Ctrl + 3 |
+| Space + F | Win + Ctrl + 4 |
+| Space + Q | Win + Ctrl + 5 |
+| Space + W | Win + Ctrl + 6 |
+| Space + E | Win + Ctrl + 7 |
+| Space + R | Win + Ctrl + 8 |
+| Space + Insert | Backspace |
+| Space + G | Delete |
+| Space + H | Left |
+| Space + J | Down |
+| Space + K | Up |
 | Space + L | Right |
-| Space + N | Page Down |
-| Space + M | Delete |
+| Space + I | Home |
+| Space + O | End |
 
 Use the key dropdowns to choose a binding, or click a key field and press a physical key to capture it. Letters, digits, punctuation, arrows, function keys, and special keys such as Insert, Backspace, Home, and Delete are supported. Choose Ctrl, Alt, Shift, and/or Win inline before the output key to send a chord such as Win+Ctrl+1. Duplicate trigger keys are highlighted and can be removed with one action. The interface includes Light and Dark themes, an unsaved-changes indicator, and save/reset controls. **Start RustSpace with Windows** is enabled by default; startup launches the app hidden in the notification area. Settings are stored in `%APPDATA%\RustSpace\config.json` and applied immediately when saved. Physical Shift, Ctrl, and Alt pass through so they can combine with remapped navigation keys. The hook tracks key releases and ignores its own synthetic events.
 
@@ -40,7 +47,7 @@ Requires the Rust toolchain and Windows. From this directory:
 cargo run --release --bin rustspace
 ```
 
-The embedded app and tray icon can be regenerated with `node assets/generate_icon.js`.
+The embedded app, taskbar, installer, and tray icons can be regenerated with `node assets/generate_icon.js`.
 
 The app opens as `rustspace.exe` and stays active in the notification area when you close the settings window. Choose Exit from the tray icon menu to stop it.
 

@@ -1,6 +1,6 @@
 [package]
 name = "rustspace"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "A Windows home-row keyboard utility implemented in Rust"
 license = "Unlicense"
@@ -13,7 +13,10 @@ serde_json = "1"
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow"] }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 semver = "1"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+winres = "0.1.12"
 
 [[bin]]
 name = "rustspace"

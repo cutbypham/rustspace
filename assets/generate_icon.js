@@ -102,3 +102,18 @@ const png = Buffer.concat([
 const output = path.join(__dirname, 'rustspace.png');
 fs.writeFileSync(output, png);
 console.log(`Wrote ${output}`);
+
+// Windows uses the executable's icon resource for taskbar pins and file views.
+const icoHeader = Buffer.alloc(22);
+icoHeader.writeUInt16LE(0, 0); // Reserved.
+icoHeader.writeUInt16LE(1, 2); // Image type: icon.
+icoHeader.writeUInt16LE(1, 4); // One PNG-backed image.
+icoHeader[6] = size;
+icoHeader[7] = size;
+icoHeader.writeUInt16LE(1, 10); // Color planes.
+icoHeader.writeUInt16LE(32, 12); // Bits per pixel.
+icoHeader.writeUInt32LE(png.length, 14);
+icoHeader.writeUInt32LE(icoHeader.length, 18);
+const icoOutput = path.join(__dirname, 'rustspace.ico');
+fs.writeFileSync(icoOutput, Buffer.concat([icoHeader, png]));
+console.log(`Wrote ${icoOutput}`);
