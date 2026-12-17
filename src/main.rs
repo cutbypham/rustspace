@@ -155,8 +155,8 @@ mod windows_app {
         true
     }
 
-    const DEFAULT_SPACE_HOLD_DELAY_MS: u32 = 100;
-    const MAX_SPACE_HOLD_DELAY_MS: u32 = 300;
+    const DEFAULT_SPACE_HOLD_DELAY_MS: u32 = 20;
+    const MAX_SPACE_HOLD_DELAY_MS: u32 = 100;
 
     fn default_space_hold_delay_ms() -> u32 {
         DEFAULT_SPACE_HOLD_DELAY_MS
@@ -962,7 +962,7 @@ mod windows_app {
                                 &mut self.settings.space_hold_delay_ms,
                                 0..=MAX_SPACE_HOLD_DELAY_MS,
                             )
-                            .step_by(10.0)
+                            .step_by(5.0)
                             .suffix(" ms"),
                         )
                         .on_hover_text(
