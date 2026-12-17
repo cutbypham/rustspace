@@ -36,9 +36,11 @@ mod windows_app {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, GetCursorPos, HICON, LR_DEFAULTCOLOR, MF_STRING,
-        RegisterClassW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-        WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+        GetMessageW, HICON, LR_DEFAULTCOLOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassW, SW_RESTORE, SendMessageW, SetForegroundWindow, ShowWindow, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+        WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
     };
 
     type Bool = i32;
@@ -49,6 +51,13 @@ mod windows_app {
     type Lresult = isize;
     type Hhook = *mut c_void;
     type Hinstance = *mut c_void;
+
+    #[repr(C)]
+    struct CopyDataStruct {
+        dw_data: usize,
+        cb_data: u32,
+        lp_data: *mut c_void,
+    }
 
     const WH_KEYBOARD_LL: i32 = 13;
     const HC_ACTION: i32 = 0;
@@ -78,8 +87,15 @@ mod windows_app {
     const VK_SNAPSHOT: u32 = 0x2c;
 
     const TRAY_MESSAGE: u32 = WM_APP + 17;
+    const AGENT_QUIT_MESSAGE: u32 = WM_APP + 18;
+    const SET_ENABLED_MESSAGE: u32 = WM_APP + 19;
+    const APPLY_SETTINGS_COPYDATA: usize = 1;
     const MENU_SHOW: i32 = 1;
     const MENU_EXIT: i32 = 2;
+    const AGENT_MUTEX_NAME: &str = "Local\\RustSpace.Agent.SingleInstance";
+    const UI_MUTEX_NAME: &str = "Local\\RustSpace.Settings.SingleInstance";
+    const TRAY_WINDOW_CLASS: &str = "RustSpaceTrayHost";
+    const SETTINGS_WINDOW_TITLE: &str = "RustSpace";
     const GITHUB_LATEST_RELEASE: &str =
         "https://api.github.com/repos/cutbypham/rustspace/releases/latest";
     const GITHUB_RELEASE_DOWNLOAD_PREFIX: &str =
@@ -683,6 +699,51 @@ mod windows_app {
         ENABLED.store(settings.enabled, Ordering::Relaxed);
     }
 
+    fn tray_window() -> HWND {
+        let class_name: Vec<u16> = TRAY_WINDOW_CLASS.encode_utf16().chain(Some(0)).collect();
+        unsafe { FindWindowW(class_name.as_ptr(), class_name.as_ptr()) }
+    }
+
+    fn notify_agent_settings(settings: &Settings) -> Result<(), String> {
+        let hwnd = tray_window();
+        if hwnd.is_null() {
+            return Err("The RustSpace background app is not responding.".into());
+        }
+        let contents = serde_json::to_vec(settings).map_err(|error| error.to_string())?;
+        let data = CopyDataStruct {
+            dw_data: APPLY_SETTINGS_COPYDATA,
+            cb_data: contents.len() as u32,
+            lp_data: contents.as_ptr().cast_mut().cast(),
+        };
+        let accepted = unsafe {
+            SendMessageW(
+                hwnd,
+                WM_COPYDATA,
+                0,
+                (&data as *const CopyDataStruct) as LPARAM,
+            )
+        };
+        if accepted == 1 {
+            Ok(())
+        } else {
+            Err("The RustSpace background app could not apply the settings.".into())
+        }
+    }
+
+    fn notify_agent_enabled(enabled: bool) -> Result<(), String> {
+        let hwnd = tray_window();
+        if hwnd.is_null() {
+            return Err("The RustSpace background app is not responding.".into());
+        }
+        let accepted =
+            unsafe { SendMessageW(hwnd, SET_ENABLED_MESSAGE, if enabled { 1 } else { 0 }, 0) };
+        if accepted == 1 {
+            Ok(())
+        } else {
+            Err("The RustSpace background app could not apply the setting.".into())
+        }
+    }
+
     struct RustSpaceApp {
         settings: Settings,
         saved_settings: Settings,
@@ -782,16 +843,25 @@ mod windows_app {
             match save_settings(&self.settings) {
                 Ok(()) => {
                     apply_settings(&self.settings);
+                    let agent_result = notify_agent_settings(&self.settings);
                     self.saved_settings = self.settings.clone();
-                    match set_start_with_windows(self.settings.start_with_windows) {
-                        Ok(()) => {
+                    match (
+                        set_start_with_windows(self.settings.start_with_windows),
+                        agent_result,
+                    ) {
+                        (Ok(()), Ok(())) => {
                             self.notice = "Settings saved and applied.".into();
                             self.is_error = false;
                         }
-                        Err(error) => {
+                        (Err(error), _) => {
                             self.notice = format!(
                                 "Settings saved, but startup could not be updated: {error}"
                             );
+                            self.is_error = true;
+                        }
+                        (_, Err(error)) => {
+                            self.notice =
+                                format!("Settings saved, but could not be applied: {error}");
                             self.is_error = true;
                         }
                     }
@@ -871,13 +941,6 @@ mod windows_app {
     impl eframe::App for RustSpaceApp {
         fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
             let ctx = ui.ctx().clone();
-            if ui.input(|input| input.viewport().close_requested()) {
-                if EXIT_REQUESTED.load(Ordering::Relaxed) {
-                    return;
-                }
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            }
             self.capture_key(&ctx);
             apply_theme(&ctx, self.settings.theme);
             let palette = ui_palette(self.settings.theme);
@@ -926,6 +989,13 @@ mod windows_app {
                         if ui.checkbox(&mut enabled, "Enable RustSpace").changed() {
                             self.settings.enabled = enabled;
                             ENABLED.store(enabled, Ordering::Relaxed);
+                            if let Err(error) = notify_agent_enabled(enabled) {
+                                self.notice = error;
+                                self.is_error = true;
+                            } else {
+                                self.notice = "Enable setting applied.".into();
+                                self.is_error = false;
+                            }
                         }
                         ui.checkbox(
                             &mut self.settings.start_with_windows,
@@ -1568,16 +1638,24 @@ mod windows_app {
     }
 
     fn show_main_window() {
-        if let Some(context) = GUI_CONTEXT.get() {
-            context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            context.send_viewport_cmd(egui::ViewportCommand::Focus);
-            context.request_repaint();
+        match std::env::current_exe() {
+            Ok(executable) => {
+                if let Err(error) = Command::new(executable).arg("--ui").spawn() {
+                    show_error(&format!("Could not open RustSpace settings: {error}"));
+                }
+            }
+            Err(error) => show_error(&format!("Could not locate RustSpace.exe: {error}")),
         }
     }
 
     fn exit_application() {
         EXIT_REQUESTED.store(true, Ordering::Relaxed);
+        let hwnd = tray_window();
+        if !hwnd.is_null() {
+            unsafe {
+                PostMessageW(hwnd, AGENT_QUIT_MESSAGE, 0, 0);
+            }
+        }
         if let Some(context) = GUI_CONTEXT.get() {
             context.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -1620,12 +1698,58 @@ mod windows_app {
         }
     }
 
+    fn request_agent_exit() {
+        EXIT_REQUESTED.store(true, Ordering::Relaxed);
+        let title: Vec<u16> = SETTINGS_WINDOW_TITLE
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let ui = unsafe { FindWindowW(null_mut(), title.as_ptr()) };
+        if !ui.is_null() {
+            unsafe {
+                PostMessageW(ui, WM_CLOSE, 0, 0);
+            }
+        }
+        unsafe {
+            PostQuitMessage(0);
+        }
+    }
+
     unsafe extern "system" fn tray_window_proc(
         hwnd: HWND,
         message: u32,
         _w_param: WPARAM,
         l_param: LPARAM,
     ) -> LRESULT {
+        if message == WM_COPYDATA {
+            if l_param == 0 {
+                return 0;
+            }
+            let data = unsafe { &*(l_param as *const CopyDataStruct) };
+            if data.dw_data != APPLY_SETTINGS_COPYDATA
+                || data.lp_data.is_null()
+                || data.cb_data == 0
+                || data.cb_data > 65_536
+            {
+                return 0;
+            }
+            let bytes = unsafe {
+                std::slice::from_raw_parts(data.lp_data.cast::<u8>(), data.cb_data as usize)
+            };
+            if let Ok(settings) = serde_json::from_slice::<Settings>(bytes) {
+                apply_settings(&settings);
+                return 1;
+            }
+            return 0;
+        }
+        if message == AGENT_QUIT_MESSAGE {
+            request_agent_exit();
+            return 0;
+        }
+        if message == SET_ENABLED_MESSAGE {
+            ENABLED.store(_w_param != 0, Ordering::Relaxed);
+            return 1;
+        }
         if message == TRAY_MESSAGE {
             match l_param as u32 & 0xffff {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT => show_main_window(),
@@ -1733,8 +1857,8 @@ mod windows_app {
     struct InstanceMutex(HANDLE);
 
     impl InstanceMutex {
-        fn acquire() -> Result<Option<Self>, String> {
-            let name: Vec<u16> = "Local\\RustSpace.SingleInstance\0".encode_utf16().collect();
+        fn acquire(name: &str) -> Result<Option<Self>, String> {
+            let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
             let handle = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
             if handle.is_null() {
                 return Err("Could not enforce the single-instance setting.".into());
@@ -1792,19 +1916,29 @@ mod windows_app {
         unsafe {
             SetCurrentProcessExplicitAppUserModelID(app_user_model_id.as_ptr());
         }
-        let _instance_mutex = match InstanceMutex::acquire()? {
-            Some(mutex) => mutex,
-            None if std::env::args().any(|arg| arg == "--background") => return Ok(()),
-            None => {
-                return Err(
-                    "RustSpace is already running. Open it from the notification area.".into(),
-                );
-            }
-        };
-        let (settings, mut notice) = load_settings();
-        if let Err(error) = set_start_with_windows(settings.start_with_windows) {
-            notice = Some(error);
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.iter().any(|arg| arg == "--ui") {
+            return run_settings_ui();
         }
+        if args.iter().any(|arg| arg == "--background") {
+            let Some(mutex) = InstanceMutex::acquire(AGENT_MUTEX_NAME)? else {
+                return Ok(());
+            };
+            return run_agent(mutex, false);
+        }
+
+        match InstanceMutex::acquire(AGENT_MUTEX_NAME)? {
+            Some(mutex) => run_agent(mutex, true),
+            None => {
+                show_main_window();
+                Ok(())
+            }
+        }
+    }
+
+    fn run_agent(_instance_mutex: InstanceMutex, show_settings: bool) -> Result<(), String> {
+        let (settings, _) = load_settings();
+        let _ = set_start_with_windows(settings.start_with_windows);
         apply_settings(&settings);
         let _tray_host = TrayHost::install()?;
 
@@ -1818,6 +1952,36 @@ mod windows_app {
         }
         let _hook_guard = HookGuard(hook);
 
+        if show_settings {
+            show_main_window();
+        }
+
+        let mut message = MSG::default();
+        loop {
+            let result = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
+            if result == 0 {
+                break;
+            }
+            if result == -1 {
+                return Err("The RustSpace background message loop failed.".into());
+            }
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        Ok(())
+    }
+
+    fn run_settings_ui() -> Result<(), String> {
+        let _ui_mutex = match InstanceMutex::acquire(UI_MUTEX_NAME)? {
+            Some(mutex) => mutex,
+            None => {
+                activate_existing_settings_window();
+                return Ok(());
+            }
+        };
+        let (settings, notice) = load_settings();
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([700.0, 620.0])
@@ -1826,7 +1990,7 @@ mod windows_app {
                     eframe::icon_data::from_png_bytes(include_bytes!("../assets/rustspace.png"))
                         .expect("embedded RustSpace icon is valid PNG"),
                 ))
-                .with_visible(!std::env::args().any(|arg| arg == "--background")),
+                .with_visible(true),
             ..Default::default()
         };
         eframe::run_native(
@@ -1838,6 +2002,24 @@ mod windows_app {
             }),
         )
         .map_err(|error| format!("Could not open RustSpace settings: {error}"))
+    }
+
+    fn activate_existing_settings_window() {
+        let title: Vec<u16> = SETTINGS_WINDOW_TITLE
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        for _ in 0..20 {
+            let hwnd = unsafe { FindWindowW(null_mut(), title.as_ptr()) };
+            if !hwnd.is_null() {
+                unsafe {
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     pub fn show_error(error: &str) {

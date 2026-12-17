@@ -6,7 +6,7 @@ RustSpace is a Windows keyboard utility inspired by [TouchCursor](https://github
 
 ## Features
 
-The Windows app installs a global low-level keyboard hook and opens a settings window. Hold Space to activate the key layer; tap Space alone to type a space. The default bindings are:
+The Windows app runs a background process for the global keyboard hook and notification-area icon. It opens the settings window only when you launch RustSpace or choose Open from the tray. Hold Space to activate the key layer; tap Space alone to type a space. The default bindings are:
 
 | Chord | Output |
 | --- | --- |
@@ -29,7 +29,7 @@ The Windows app installs a global low-level keyboard hook and opens a settings w
 
 Use the key dropdowns to choose a binding, or click a key field and press a physical key to capture it. Letters, digits, punctuation, arrows, function keys, and special keys such as Insert, Backspace, Home, and Delete are supported. Choose Ctrl, Alt, Shift, and/or Win inline before the output key to send a chord such as Win+Ctrl+1. Space uses tap-mod behavior: tapping it sends Space; pressing a mapped key while Space is still down triggers that mapping immediately, with no hold timer. This follows the “hold on other key press” pattern used by [QMK Layer-Tap](https://github.com/qmk/qmk_firmware/blob/master/docs/tap_hold.md). Duplicate trigger keys are highlighted and can be removed with one action. The interface includes Light and Dark themes, an unsaved-changes indicator, and save/reset controls. **Start RustSpace with Windows** is enabled by default; startup launches the app hidden in the notification area. Settings are stored in `%APPDATA%\RustSpace\config.json` and applied immediately when saved. Physical Shift, Ctrl, and Alt pass through so they can combine with remapped navigation keys. The hook tracks key releases and ignores its own synthetic events.
 
-Closing the settings window hides RustSpace in the notification area while the keyboard layer remains active. Click the RustSpace tray icon to reopen settings; right-click it for Open and Exit options, or use **Quit program** in the settings window to exit. Use **Check for updates** to check GitHub Releases and launch the installer when a newer version is available. Training mode and per-program rules are not implemented yet.
+Closing the settings window returns RustSpace to the notification area and exits the UI process; the background hook keeps running. Click the RustSpace tray icon to reopen settings; right-click it for Open and Exit options, or use **Quit program** in the settings window to exit both processes. Only one background process and one settings window can run at a time. Use **Check for updates** to check GitHub Releases and launch the installer when a newer version is available. Training mode and per-program rules are not implemented yet.
 
 ## Install and update
 
@@ -49,7 +49,7 @@ cargo run --release --bin rustspace
 
 The embedded app, taskbar, installer, and tray icons can be regenerated with `node assets/generate_icon.js`.
 
-The app opens as `rustspace.exe` and stays active in the notification area when you close the settings window. Choose Exit from the tray icon menu to stop it.
+The app opens as `rustspace.exe`. The background process stays in the notification area when you close the settings window, and the settings UI exits until you open it again. Choose Exit from the tray icon menu to stop RustSpace.
 
 ## License
 
