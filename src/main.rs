@@ -532,6 +532,12 @@ mod windows_app {
             .join("config.json"))
     }
 
+    fn draft_path() -> Result<PathBuf, String> {
+        let mut path = config_path()?;
+        path.set_file_name("draft.json");
+        Ok(path)
+    }
+
     fn legacy_config_path() -> Result<PathBuf, String> {
         let app_data = std::env::var_os("APPDATA")
             .ok_or_else(|| "Windows did not provide an APPDATA folder.".to_string())?;
@@ -609,6 +615,44 @@ mod windows_app {
             .map_err(|error| format!("Could not create settings folder: {error}"))?;
         let contents = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
         std::fs::write(path, contents).map_err(|error| format!("Could not save settings: {error}"))
+    }
+
+    fn load_draft() -> Option<Settings> {
+        let contents = std::fs::read_to_string(draft_path().ok()?).ok()?;
+        let settings = serde_json::from_str::<Settings>(&contents).ok()?;
+        let valid: HashSet<u32> = key_choices().into_iter().map(|key| key.vk).collect();
+        settings
+            .bindings
+            .iter()
+            .all(|binding| {
+                binding.input != VK_SPACE
+                    && valid.contains(&binding.input)
+                    && valid.contains(&binding.output)
+            })
+            .then_some(settings)
+    }
+
+    fn save_draft(settings: &Settings) -> Result<(), String> {
+        let path = draft_path()?;
+        let folder = path
+            .parent()
+            .ok_or_else(|| "Could not find the settings folder.".to_string())?;
+        std::fs::create_dir_all(folder)
+            .map_err(|error| format!("Could not create settings folder: {error}"))?;
+        let contents = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
+        std::fs::write(path, contents)
+            .map_err(|error| format!("Could not preserve unsaved changes: {error}"))
+    }
+
+    fn clear_draft() {
+        let Ok(path) = draft_path() else {
+            return;
+        };
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
     }
 
     fn set_start_with_windows(enabled: bool) -> Result<(), String> {
@@ -763,9 +807,9 @@ mod windows_app {
     }
 
     impl RustSpaceApp {
-        fn new(settings: Settings, notice: Option<String>) -> Self {
+        fn new(settings: Settings, saved_settings: Settings, notice: Option<String>) -> Self {
             Self {
-                saved_settings: settings.clone(),
+                saved_settings,
                 settings,
                 choices: key_choices(),
                 notice: notice.unwrap_or_else(|| "Changes take effect when you save.".into()),
@@ -845,6 +889,7 @@ mod windows_app {
                     apply_settings(&self.settings);
                     let agent_result = notify_agent_settings(&self.settings);
                     self.saved_settings = self.settings.clone();
+                    clear_draft();
                     match (
                         set_start_with_windows(self.settings.start_with_windows),
                         agent_result,
@@ -941,6 +986,19 @@ mod windows_app {
     impl eframe::App for RustSpaceApp {
         fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
             let ctx = ui.ctx().clone();
+            if ui.input(|input| input.viewport().close_requested())
+                && !EXIT_REQUESTED.load(Ordering::Relaxed)
+            {
+                if self.has_unsaved_changes() {
+                    if let Err(error) = save_draft(&self.settings) {
+                        self.notice = error;
+                        self.is_error = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    }
+                } else {
+                    clear_draft();
+                }
+            }
             self.capture_key(&ctx);
             apply_theme(&ctx, self.settings.theme);
             let palette = ui_palette(self.settings.theme);
@@ -1746,6 +1804,10 @@ mod windows_app {
             request_agent_exit();
             return 0;
         }
+        if message == WM_CLOSE {
+            request_agent_exit();
+            return 0;
+        }
         if message == SET_ENABLED_MESSAGE {
             ENABLED.store(_w_param != 0, Ordering::Relaxed);
             return 1;
@@ -1981,7 +2043,10 @@ mod windows_app {
                 return Ok(());
             }
         };
-        let (settings, notice) = load_settings();
+        let (saved_settings, notice) = load_settings();
+        let settings = load_draft()
+            .filter(|draft| *draft != saved_settings)
+            .unwrap_or_else(|| saved_settings.clone());
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([700.0, 620.0])
@@ -1998,7 +2063,11 @@ mod windows_app {
             options,
             Box::new(move |creation_context| {
                 let _ = GUI_CONTEXT.set(creation_context.egui_ctx.clone());
-                Ok(Box::new(RustSpaceApp::new(settings, notice)))
+                Ok(Box::new(RustSpaceApp::new(
+                    settings,
+                    saved_settings,
+                    notice,
+                )))
             }),
         )
         .map_err(|error| format!("Could not open RustSpace settings: {error}"))
