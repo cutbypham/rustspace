@@ -9,14 +9,15 @@ fn main() {
 mod windows_app {
     use eframe::egui;
     use serde::{Deserialize, Serialize};
+    use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc::{self, Receiver, TryRecvError};
     use std::sync::{Arc, OnceLock, RwLock};
     use std::time::Duration;
@@ -67,7 +68,20 @@ mod windows_app {
     const WM_SYSKEYUP: Uint = 0x0105;
     const LLKHF_INJECTED: Dword = 0x10;
     const INPUT_KEYBOARD: Dword = 1;
+    const KEYEVENTF_EXTENDEDKEY: Dword = 0x0001;
     const KEYEVENTF_KEYUP: Dword = 0x0002;
+    const MAPVK_VK_TO_VSC: Uint = 0;
+    const WM_NULL: u32 = 0x0000;
+    const WM_TIMER: u32 = 0x0113;
+    const WM_POWERBROADCAST: u32 = 0x0218;
+    const PBT_APMRESUMESUSPEND: usize = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+    const RECONCILE_TIMER_ID: usize = 1;
+    const RECONCILE_INTERVAL_MS: Uint = 2_000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: Dword = 0x1000;
+    const ERROR_ACCESS_DENIED: Dword = 5;
+    const MOVEFILE_REPLACE_EXISTING: Dword = 0x0001;
+    const MOVEFILE_WRITE_THROUGH: Dword = 0x0008;
 
     const VK_SPACE: u32 = 0x20;
     const VK_BACK: u32 = 0x08;
@@ -102,6 +116,7 @@ mod windows_app {
         "https://github.com/cutbypham/rustspace/releases/download/";
     static GUI_CONTEXT: OnceLock<egui::Context> = OnceLock::new();
     static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
     struct Binding {
@@ -587,61 +602,99 @@ mod windows_app {
                 );
             }
         };
+        let valid: HashSet<u32> = key_choices().into_iter().map(|key| key.vk).collect();
+        let original_len = settings.bindings.len();
+        settings.bindings.retain(|binding| {
+            binding.input != VK_SPACE
+                && valid.contains(&binding.input)
+                && valid.contains(&binding.output)
+        });
+        let dropped_invalid = original_len.saturating_sub(settings.bindings.len());
         if settings.bindings.is_empty() {
             settings.bindings = default_bindings();
         }
-        let valid: HashSet<u32> = key_choices().into_iter().map(|key| key.vk).collect();
-        if settings.bindings.iter().any(|binding| {
-            binding.input == VK_SPACE
-                || !valid.contains(&binding.input)
-                || !valid.contains(&binding.output)
-        }) {
-            return (
-                default_settings(),
-                Some("The saved key bindings were invalid; defaults were loaded.".into()),
-            );
-        }
-        let notice = migrated
-            .then(|| "Loaded earlier settings. Save to move them to %APPDATA%\\RustSpace.".into());
+        let notice = if dropped_invalid > 0 {
+            Some(format!(
+                "Skipped {dropped_invalid} invalid saved binding{}. Save to clean up config.json.",
+                if dropped_invalid == 1 { "" } else { "s" }
+            ))
+        } else if migrated {
+            Some("Loaded earlier settings. Save to move them to %APPDATA%\\RustSpace.".into())
+        } else {
+            None
+        };
         (settings, notice)
+    }
+
+    fn write_file_atomic(path: &Path, contents: &str) -> Result<(), String> {
+        let folder = path
+            .parent()
+            .ok_or_else(|| "Could not find the settings folder.".to_string())?;
+        std::fs::create_dir_all(folder)
+            .map_err(|error| format!("Could not create settings folder: {error}"))?;
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("config.json");
+        let tmp_path = folder.join(format!("{file_name}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp_path, contents)
+            .map_err(|error| format!("Could not write temporary file: {error}"))?;
+        let src_wide: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let moved = unsafe {
+            MoveFileExW(
+                src_wide.as_ptr(),
+                dst_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Could not atomically replace {} (Win32 error {}).",
+                file_name,
+                unsafe { GetLastError() }
+            ));
+        }
+        Ok(())
     }
 
     fn save_settings(settings: &Settings) -> Result<(), String> {
         let path = config_path()?;
-        let folder = path
-            .parent()
-            .ok_or_else(|| "Could not find the settings folder.".to_string())?;
-        std::fs::create_dir_all(folder)
-            .map_err(|error| format!("Could not create settings folder: {error}"))?;
         let contents = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
-        std::fs::write(path, contents).map_err(|error| format!("Could not save settings: {error}"))
+        write_file_atomic(&path, &contents)
+            .map_err(|error| format!("Could not save settings: {error}"))
     }
 
     fn load_draft() -> Option<Settings> {
         let contents = std::fs::read_to_string(draft_path().ok()?).ok()?;
-        let settings = serde_json::from_str::<Settings>(&contents).ok()?;
+        let mut settings = serde_json::from_str::<Settings>(&contents).ok()?;
         let valid: HashSet<u32> = key_choices().into_iter().map(|key| key.vk).collect();
-        settings
-            .bindings
-            .iter()
-            .all(|binding| {
-                binding.input != VK_SPACE
-                    && valid.contains(&binding.input)
-                    && valid.contains(&binding.output)
-            })
-            .then_some(settings)
+        settings.bindings.retain(|binding| {
+            binding.input != VK_SPACE
+                && valid.contains(&binding.input)
+                && valid.contains(&binding.output)
+        });
+        (!settings.bindings.is_empty()).then_some(settings)
     }
 
     fn save_draft(settings: &Settings) -> Result<(), String> {
         let path = draft_path()?;
-        let folder = path
-            .parent()
-            .ok_or_else(|| "Could not find the settings folder.".to_string())?;
-        std::fs::create_dir_all(folder)
-            .map_err(|error| format!("Could not create settings folder: {error}"))?;
         let contents = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
-        std::fs::write(path, contents)
+        write_file_atomic(&path, &contents)
             .map_err(|error| format!("Could not preserve unsaved changes: {error}"))
+    }
+
+    fn is_dev_build_exe(path: &Path) -> bool {
+        if cfg!(debug_assertions) {
+            return true;
+        }
+        let components: Vec<String> = path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        components.iter().any(|c| c == "target")
+            && components.iter().any(|c| c == "debug" || c == "release")
     }
 
     fn clear_draft() {
@@ -886,7 +939,6 @@ mod windows_app {
             }
             match save_settings(&self.settings) {
                 Ok(()) => {
-                    apply_settings(&self.settings);
                     let agent_result = notify_agent_settings(&self.settings);
                     self.saved_settings = self.settings.clone();
                     clear_draft();
@@ -1046,13 +1098,27 @@ mod windows_app {
                         let mut enabled = self.settings.enabled;
                         if ui.checkbox(&mut enabled, "Enable RustSpace").changed() {
                             self.settings.enabled = enabled;
-                            ENABLED.store(enabled, Ordering::Relaxed);
-                            if let Err(error) = notify_agent_enabled(enabled) {
-                                self.notice = error;
-                                self.is_error = true;
-                            } else {
-                                self.notice = "Enable setting applied.".into();
-                                self.is_error = false;
+                            let mut persisted = self.saved_settings.clone();
+                            persisted.enabled = enabled;
+                            let save_result = save_settings(&persisted);
+                            let agent_result = notify_agent_enabled(enabled);
+                            match (save_result, agent_result) {
+                                (Ok(()), Ok(())) => {
+                                    self.saved_settings.enabled = enabled;
+                                    self.notice = "Enable setting saved and applied.".into();
+                                    self.is_error = false;
+                                }
+                                (Err(error), _) => {
+                                    self.notice = format!(
+                                        "Enable applied, but could not save to config.json: {error}"
+                                    );
+                                    self.is_error = true;
+                                }
+                                (Ok(()), Err(error)) => {
+                                    self.saved_settings.enabled = enabled;
+                                    self.notice = error;
+                                    self.is_error = true;
+                                }
                             }
                         }
                         ui.checkbox(
@@ -1310,8 +1376,13 @@ mod windows_app {
                     if let Some(status) = &self.update_status {
                         ui.colored_label(palette.muted, status);
                     }
-                    if self.is_error {
-                        ui.colored_label(palette.error, &self.notice);
+                    if !self.notice.is_empty() {
+                        let color = if self.is_error {
+                            palette.error
+                        } else {
+                            palette.muted
+                        };
+                        ui.colored_label(color, &self.notice);
                     }
                 });
         }
@@ -1377,6 +1448,37 @@ mod windows_app {
             return Err("GitHub returned an unexpected installer download URL.".into());
         }
 
+        let checksum_name = format!("{installer_name}.sha256");
+        let expected_checksum_url = format!(
+            "{GITHUB_RELEASE_DOWNLOAD_PREFIX}{}/{checksum_name}",
+            release.tag_name
+        );
+        let checksum_asset = release
+            .assets
+            .iter()
+            .find(|asset| asset.name == checksum_name)
+            .ok_or_else(|| {
+                format!(
+                    "RustSpace {latest_version} is available, but its SHA-256 checksum file is missing."
+                )
+            })?;
+        if checksum_asset.browser_download_url != expected_checksum_url {
+            return Err("GitHub returned an unexpected checksum download URL.".into());
+        }
+
+        let checksum_text = client
+            .get(&checksum_asset.browser_download_url)
+            .send()
+            .and_then(reqwest::blocking::Response::error_for_status)
+            .and_then(reqwest::blocking::Response::text)
+            .map_err(|error| format!("Could not download the installer checksum: {error}"))?;
+        let expected_hash = checksum_text
+            .split_whitespace()
+            .next()
+            .map(|token| token.to_ascii_lowercase())
+            .filter(|token| token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| "GitHub returned an invalid SHA-256 checksum file.".to_string())?;
+
         let response = client
             .get(&asset.browser_download_url)
             .send()
@@ -1396,6 +1498,14 @@ mod windows_app {
             return Err("The RustSpace installer is larger than expected.".into());
         }
 
+        let actual_hash = crate::core_logic::sha256_hex(&installer_bytes);
+        if actual_hash != expected_hash {
+            return Err(
+                "Downloaded installer failed SHA-256 checksum verification; update aborted.".into(),
+            );
+        }
+
+        cleanup_old_temp_installers();
         let installer_path = std::env::temp_dir().join(format!(
             "RustSpace-Setup-v{latest_version}-{}.exe",
             std::process::id()
@@ -1410,6 +1520,21 @@ mod windows_app {
             Err(error) => {
                 let _ = std::fs::remove_file(&installer_path);
                 Err(format!("Could not start the RustSpace installer: {error}"))
+            }
+        }
+    }
+
+    fn cleanup_old_temp_installers() {
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with("RustSpace-Setup-v") && name.ends_with(".exe") {
+                let _ = std::fs::remove_file(entry.path());
             }
         }
     }
@@ -1460,10 +1585,18 @@ mod windows_app {
         data: InputData,
     }
 
-    #[derive(Clone, Copy)]
-    struct HeldOutput {
-        output: u32,
-        modifiers: Modifiers,
+    use crate::core_logic::{HookState, Modifiers as CoreModifiers, TapBinding};
+
+    fn to_tap_binding(binding: Binding) -> TapBinding {
+        TapBinding {
+            output: binding.output,
+            modifiers: CoreModifiers {
+                ctrl: binding.modifiers.ctrl,
+                alt: binding.modifiers.alt,
+                shift: binding.modifiers.shift,
+                win: binding.modifiers.win,
+            },
+        }
     }
 
     #[link(name = "user32")]
@@ -1477,6 +1610,17 @@ mod windows_app {
         fn UnhookWindowsHookEx(hook: Hhook) -> Bool;
         fn CallNextHookEx(hook: Hhook, code: i32, w_param: Wparam, l_param: Lparam) -> Lresult;
         fn SendInput(count: Uint, inputs: *const Input, size: i32) -> Uint;
+        fn MapVirtualKeyW(code: Uint, map_type: Uint) -> Uint;
+        fn GetForegroundWindow() -> HWND;
+        fn RegisterWindowMessageW(string: *const u16) -> Uint;
+        fn SetTimer(hwnd: HWND, id_event: usize, elapse: Uint, timer_func: *const c_void) -> usize;
+        fn KillTimer(hwnd: HWND, id_event: usize) -> Bool;
+        fn EnumWindows(
+            enum_func: unsafe extern "system" fn(HWND, LPARAM) -> Bool,
+            l_param: LPARAM,
+        ) -> Bool;
+        fn GetWindowTextW(hwnd: HWND, string: *mut u16, max_count: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: HWND, process_id: *mut Dword) -> Dword;
         fn MessageBoxW(
             window: *mut c_void,
             text: *const u16,
@@ -1488,21 +1632,63 @@ mod windows_app {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> Hinstance;
+        fn OpenProcess(desired_access: Dword, inherit_handle: Bool, process_id: Dword) -> HANDLE;
+        fn QueryFullProcessImageNameW(
+            process: HANDLE,
+            flags: Dword,
+            exe_name: *mut u16,
+            size: *mut Dword,
+        ) -> Bool;
+        fn MoveFileExW(
+            existing_file_name: *const u16,
+            new_file_name: *const u16,
+            flags: Dword,
+        ) -> Bool;
     }
 
-    static mut SPACE_HELD: bool = false;
-    static mut SPACE_USED: bool = false;
-    static mut SPACE_BLOCKED: bool = false;
-    static mut HELD_OUTPUTS: [Option<HeldOutput>; 256] = [None; 256];
+    thread_local! {
+        static HOOK_STATE: RefCell<HookState> = const { RefCell::new(HookState::new()) };
+        static HOOK_HANDLE: Cell<Hhook> = const { Cell::new(null_mut()) };
+        static TRAY_ICON_DATA: RefCell<Option<NOTIFYICONDATAW>> = const { RefCell::new(None) };
+    }
+
+    fn is_extended_key(vk: u32) -> bool {
+        matches!(
+            vk,
+            VK_PRIOR
+                | VK_NEXT
+                | VK_END
+                | VK_HOME
+                | VK_LEFT
+                | VK_UP
+                | VK_RIGHT
+                | VK_DOWN
+                | VK_SNAPSHOT
+                | VK_INSERT
+                | VK_DELETE
+                | 0x5b
+                | 0x5c
+                | 0x5d
+                | 0x6f
+                | 0x90
+                | 0xa3
+                | 0xa5
+        )
+    }
 
     fn keyboard_input(vk: u32, key_up: bool) -> Input {
+        let mut flags = if key_up { KEYEVENTF_KEYUP } else { 0 };
+        if is_extended_key(vk) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        let scan = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) as u16 };
         Input {
             kind: INPUT_KEYBOARD,
             data: InputData {
                 keyboard: KeyboardInput {
                     vk: vk as u16,
-                    scan: 0,
-                    flags: if key_up { KEYEVENTF_KEYUP } else { 0 },
+                    scan,
+                    flags,
                     time: 0,
                     extra_info: 0,
                 },
@@ -1510,76 +1696,93 @@ mod windows_app {
         }
     }
 
-    const MAX_INPUT_EVENTS: usize = 5;
-
-    fn modifier_keys(modifiers: Modifiers, keys: &mut [u32; 4]) -> usize {
-        let mut count = 0;
-        if modifiers.ctrl {
-            keys[count] = 0x11;
-            count += 1;
-        }
-        if modifiers.alt {
-            keys[count] = 0x12;
-            count += 1;
-        }
-        if modifiers.shift {
-            keys[count] = 0x10;
-            count += 1;
-        }
-        if modifiers.win {
-            keys[count] = 0x5b;
-            count += 1;
-        }
-        count
-    }
+    const SEND_BATCH_SIZE: usize = 16;
 
     unsafe fn send_events(events: &[(u32, bool)]) {
-        debug_assert!(events.len() <= MAX_INPUT_EVENTS);
-        let count = events.len().min(MAX_INPUT_EVENTS);
-        let mut inputs = [keyboard_input(0, false); MAX_INPUT_EVENTS];
-        for (input, (vk, up)) in inputs.iter_mut().zip(events.iter()).take(count) {
-            *input = keyboard_input(*vk, *up);
+        if events.is_empty() {
+            return;
         }
-        // SAFETY: `inputs` contains valid Win32 INPUT layouts for this call.
-        unsafe {
-            SendInput(count as Uint, inputs.as_ptr(), size_of::<Input>() as i32);
-        }
-    }
-
-    unsafe fn send_key(vk: u32, key_up: bool) {
-        unsafe {
-            send_events(&[(vk, key_up)]);
-        }
-    }
-
-    unsafe fn send_chord_down(binding: Binding) {
-        let mut modifiers = [0; 4];
-        let modifier_count = modifier_keys(binding.modifiers, &mut modifiers);
-        let mut events = [(0, false); MAX_INPUT_EVENTS];
-        for (event, vk) in events.iter_mut().zip(modifiers.iter()).take(modifier_count) {
-            *event = (*vk, false);
-        }
-        events[modifier_count] = (binding.output, false);
-        unsafe {
-            send_events(&events[..=modifier_count]);
-        }
-    }
-
-    unsafe fn send_chord_up(held: HeldOutput) {
-        let mut modifiers = [0; 4];
-        let modifier_count = modifier_keys(held.modifiers, &mut modifiers);
-        let mut events = [(0, false); MAX_INPUT_EVENTS];
-        events[0] = (held.output, true);
-        for index in 0..modifier_count {
-            events[index + 1] = (modifiers[modifier_count - index - 1], true);
-        }
-        unsafe {
-            send_events(&events[..=modifier_count]);
+        for chunk in events.chunks(SEND_BATCH_SIZE) {
+            let mut inputs = [Input {
+                kind: INPUT_KEYBOARD,
+                data: InputData {
+                    keyboard: KeyboardInput {
+                        vk: 0,
+                        scan: 0,
+                        flags: 0,
+                        time: 0,
+                        extra_info: 0,
+                    },
+                },
+            }; SEND_BATCH_SIZE];
+            for (input, (vk, up)) in inputs.iter_mut().zip(chunk.iter()) {
+                *input = keyboard_input(*vk, *up);
+            }
+            // SAFETY: `inputs` contains valid Win32 INPUT layouts for this call.
+            unsafe {
+                SendInput(
+                    chunk.len() as Uint,
+                    inputs.as_ptr(),
+                    size_of::<Input>() as i32,
+                );
+            }
         }
     }
 
-    fn is_modifier_key(vk: u32) -> bool {
-        matches!(vk, 0x10 | 0x11 | 0x12 | 0x5b | 0x5c | 0xa0..=0xa5)
+    fn release_all_held_keys() {
+        let mut events = Vec::new();
+        HOOK_STATE.with(|state| {
+            state.borrow_mut().release_all(&mut events);
+        });
+        unsafe {
+            send_events(&events);
+        }
+    }
+
+    fn is_foreground_uipi_blocked() -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() {
+            // Secure desktop (UAC / Lock screen / Ctrl+Alt+Del)
+            return true;
+        }
+        let mut pid: Dword = 0;
+        unsafe {
+            GetWindowThreadProcessId(fg, &mut pid);
+        }
+        if pid == 0 {
+            return false;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        }
+        unsafe {
+            CloseHandle(handle);
+        }
+        false
+    }
+
+    fn reconcile_stuck_keys() {
+        let has_active = HOOK_STATE.with(|state| state.borrow().has_active_keys());
+        if has_active && is_foreground_uipi_blocked() {
+            release_all_held_keys();
+        }
+    }
+
+    fn reinstall_keyboard_hook() {
+        HOOK_HANDLE.with(|cell| {
+            let old = cell.replace(null_mut());
+            if !old.is_null() {
+                unsafe {
+                    UnhookWindowsHookEx(old);
+                }
+            }
+            let new_hook = unsafe {
+                let module = GetModuleHandleW(std::ptr::null());
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0)
+            };
+            cell.set(new_hook);
+        });
     }
 
     unsafe extern "system" fn keyboard_hook(
@@ -1604,106 +1807,46 @@ mod windows_app {
             return unsafe { CallNextHookEx(null_mut(), code, w_param, l_param) };
         }
 
-        if vk == VK_SPACE {
-            if down {
-                let new_press = !unsafe { SPACE_HELD };
-                if !ENABLED.load(Ordering::Relaxed) && new_press {
-                    return unsafe { CallNextHookEx(null_mut(), code, w_param, l_param) };
-                }
-                unsafe {
-                    if new_press {
-                        SPACE_USED = false;
-                        SPACE_BLOCKED = false;
-                    }
-                    SPACE_HELD = true;
-                }
-            } else {
-                let was_held = unsafe { SPACE_HELD };
-                if !was_held {
-                    return unsafe { CallNextHookEx(null_mut(), code, w_param, l_param) };
-                }
-                unsafe {
-                    if SPACE_BLOCKED {
-                        send_key(VK_SPACE, true);
-                    } else if !SPACE_USED {
-                        send_key(VK_SPACE, false);
-                        send_key(VK_SPACE, true);
-                    }
-                    SPACE_HELD = false;
-                    SPACE_USED = false;
-                    SPACE_BLOCKED = false;
-                }
-            }
-            return 1;
-        }
-
-        let index = vk as usize;
-        if unsafe { SPACE_BLOCKED } {
-            return unsafe { CallNextHookEx(null_mut(), code, w_param, l_param) };
-        }
-
-        if down {
-            let prior = unsafe { HELD_OUTPUTS[index] };
-            if let Some(prior) = prior {
-                unsafe {
-                    send_key(prior.output, false);
-                }
-                return 1;
-            }
-            if unsafe { SPACE_HELD } {
-                let binding = if ENABLED.load(Ordering::Relaxed) {
+        let enabled = ENABLED.load(Ordering::Relaxed);
+        let mut events = Vec::with_capacity(8);
+        let swallow = HOOK_STATE.with(|state| {
+            state.borrow_mut().handle_key(
+                vk,
+                down,
+                enabled,
+                |key| {
                     mapping_store()
                         .read()
                         .ok()
-                        .and_then(|map| map.get(&vk).copied())
-                } else {
-                    None
-                };
-                if let Some(binding) = binding {
-                    unsafe {
-                        SPACE_USED = true;
-                        HELD_OUTPUTS[index] = Some(HeldOutput {
-                            output: binding.output,
-                            modifiers: binding.modifiers,
-                        });
-                        send_chord_down(binding);
-                    }
-                    return 1;
-                } else if !is_modifier_key(vk) && !unsafe { SPACE_USED } {
-                    unsafe {
-                        SPACE_USED = true;
-                        SPACE_BLOCKED = true;
-                        send_events(&[(VK_SPACE, false), (vk, false)]);
-                    }
-                    return 1;
-                }
-            }
-        } else {
-            let output = unsafe {
-                let output = HELD_OUTPUTS[index];
-                HELD_OUTPUTS[index] = None;
-                output
-            };
-            if let Some(output) = output {
-                unsafe {
-                    send_chord_up(output);
-                }
-                return 1;
+                        .and_then(|map| map.get(&key).copied())
+                        .map(to_tap_binding)
+                },
+                &mut events,
+            )
+        });
+
+        if !events.is_empty() {
+            unsafe {
+                send_events(&events);
             }
         }
 
-        unsafe { CallNextHookEx(null_mut(), code, w_param, l_param) }
+        if swallow {
+            1
+        } else {
+            unsafe { CallNextHookEx(null_mut(), code, w_param, l_param) }
+        }
     }
 
     fn show_main_window() {
-        match std::env::current_exe() {
+        std::thread::spawn(|| match std::env::current_exe() {
             Ok(executable) => {
                 if let Err(error) = Command::new(executable).arg("--ui").spawn() {
                     show_error(&format!("Could not open RustSpace settings: {error}"));
                 }
             }
             Err(error) => show_error(&format!("Could not locate RustSpace.exe: {error}")),
-        }
+        });
     }
 
     fn exit_application() {
@@ -1747,6 +1890,7 @@ mod windows_app {
             )
         };
         unsafe {
+            PostMessageW(hwnd, WM_NULL, 0, 0);
             DestroyMenu(menu);
         }
         match command {
@@ -1756,13 +1900,75 @@ mod windows_app {
         }
     }
 
+    struct UiWindowSearch {
+        expected_exe_lower: String,
+        self_pid: Dword,
+        found: HWND,
+    }
+
+    fn process_exe_lower(pid: Dword) -> Option<String> {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as Dword;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase())
+    }
+
+    unsafe extern "system" fn enum_ui_window_proc(hwnd: HWND, l_param: LPARAM) -> Bool {
+        let search = unsafe { &mut *(l_param as *mut UiWindowSearch) };
+        let mut title_buf = [0u16; 128];
+        let len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+        if len <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+        if title != SETTINGS_WINDOW_TITLE {
+            return 1;
+        }
+        let mut pid: Dword = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == 0 || pid == search.self_pid {
+            return 1;
+        }
+        if process_exe_lower(pid).as_deref() == Some(search.expected_exe_lower.as_str()) {
+            search.found = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    fn find_rustspace_ui_window() -> HWND {
+        let Ok(exe) = std::env::current_exe() else {
+            return null_mut();
+        };
+        let mut search = UiWindowSearch {
+            expected_exe_lower: exe.to_string_lossy().to_ascii_lowercase(),
+            self_pid: std::process::id(),
+            found: null_mut(),
+        };
+        unsafe {
+            EnumWindows(
+                enum_ui_window_proc,
+                (&mut search as *mut UiWindowSearch) as LPARAM,
+            );
+        }
+        search.found
+    }
+
     fn request_agent_exit() {
         EXIT_REQUESTED.store(true, Ordering::Relaxed);
-        let title: Vec<u16> = SETTINGS_WINDOW_TITLE
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-        let ui = unsafe { FindWindowW(null_mut(), title.as_ptr()) };
+        let ui = find_rustspace_ui_window();
         if !ui.is_null() {
             unsafe {
                 PostMessageW(ui, WM_CLOSE, 0, 0);
@@ -1776,9 +1982,32 @@ mod windows_app {
     unsafe extern "system" fn tray_window_proc(
         hwnd: HWND,
         message: u32,
-        _w_param: WPARAM,
+        w_param: WPARAM,
         l_param: LPARAM,
     ) -> LRESULT {
+        let taskbar_created = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+        if taskbar_created != 0 && message == taskbar_created {
+            TRAY_ICON_DATA.with(|slot| {
+                if let Some(data) = slot.borrow().as_ref() {
+                    unsafe {
+                        Shell_NotifyIconW(NIM_ADD, data);
+                        Shell_NotifyIconW(NIM_SETVERSION, data);
+                    }
+                }
+            });
+            return 0;
+        }
+        if message == WM_TIMER && w_param == RECONCILE_TIMER_ID {
+            reconcile_stuck_keys();
+            return 0;
+        }
+        if message == WM_POWERBROADCAST
+            && matches!(w_param, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC)
+        {
+            release_all_held_keys();
+            reinstall_keyboard_hook();
+            return 1;
+        }
         if message == WM_COPYDATA {
             if l_param == 0 {
                 return 0;
@@ -1795,6 +2024,7 @@ mod windows_app {
                 std::slice::from_raw_parts(data.lp_data.cast::<u8>(), data.cb_data as usize)
             };
             if let Ok(settings) = serde_json::from_slice::<Settings>(bytes) {
+                release_all_held_keys();
                 apply_settings(&settings);
                 return 1;
             }
@@ -1809,7 +2039,11 @@ mod windows_app {
             return 0;
         }
         if message == SET_ENABLED_MESSAGE {
-            ENABLED.store(_w_param != 0, Ordering::Relaxed);
+            let enabled = w_param != 0;
+            if !enabled {
+                release_all_held_keys();
+            }
+            ENABLED.store(enabled, Ordering::Relaxed);
             return 1;
         }
         if message == TRAY_MESSAGE {
@@ -1820,7 +2054,7 @@ mod windows_app {
             }
             return 0;
         }
-        unsafe { DefWindowProcW(hwnd, message, _w_param, l_param) }
+        unsafe { DefWindowProcW(hwnd, message, w_param, l_param) }
     }
 
     struct TrayHost {
@@ -1831,6 +2065,10 @@ mod windows_app {
 
     impl TrayHost {
         fn install() -> Result<Self, String> {
+            let taskbar_msg: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+            let msg_id = unsafe { RegisterWindowMessageW(taskbar_msg.as_ptr()) };
+            TASKBAR_CREATED_MSG.store(msg_id, Ordering::Relaxed);
+
             let class_name: Vec<u16> = "RustSpaceTrayHost\0".encode_utf16().collect();
             let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
             let window_class = WNDCLASSW {
@@ -1899,14 +2137,23 @@ mod windows_app {
             unsafe {
                 data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
                 Shell_NotifyIconW(NIM_SETVERSION, &data);
+                SetTimer(
+                    hwnd,
+                    RECONCILE_TIMER_ID,
+                    RECONCILE_INTERVAL_MS,
+                    std::ptr::null(),
+                );
             }
+            TRAY_ICON_DATA.with(|slot| *slot.borrow_mut() = Some(data));
             Ok(Self { hwnd, data, icon })
         }
     }
 
     impl Drop for TrayHost {
         fn drop(&mut self) {
+            TRAY_ICON_DATA.with(|slot| *slot.borrow_mut() = None);
             unsafe {
+                KillTimer(self.hwnd, RECONCILE_TIMER_ID);
                 Shell_NotifyIconW(NIM_DELETE, &self.data);
                 DestroyWindow(self.hwnd);
                 DestroyIcon(self.icon);
@@ -1914,7 +2161,7 @@ mod windows_app {
         }
     }
 
-    struct HookGuard(Hhook);
+    struct HookGuard;
 
     struct InstanceMutex(HANDLE);
 
@@ -1946,29 +2193,15 @@ mod windows_app {
 
     impl Drop for HookGuard {
         fn drop(&mut self) {
-            // SAFETY: this guard owns the hook and all hook state is confined to
-            // the thread that owns the UI event loop.
-            unsafe {
-                for index in 0..256 {
-                    let held = HELD_OUTPUTS[index];
-                    HELD_OUTPUTS[index] = None;
-                    if let Some(held) = held {
-                        send_chord_up(held);
+            release_all_held_keys();
+            HOOK_HANDLE.with(|cell| {
+                let hook = cell.replace(null_mut());
+                if !hook.is_null() {
+                    unsafe {
+                        UnhookWindowsHookEx(hook);
                     }
                 }
-                if SPACE_HELD {
-                    if SPACE_BLOCKED {
-                        send_key(VK_SPACE, true);
-                    } else if !SPACE_USED {
-                        send_key(VK_SPACE, false);
-                        send_key(VK_SPACE, true);
-                    }
-                }
-                SPACE_HELD = false;
-                SPACE_USED = false;
-                SPACE_BLOCKED = false;
-                UnhookWindowsHookEx(self.0);
-            }
+            });
         }
     }
 
@@ -2000,7 +2233,11 @@ mod windows_app {
 
     fn run_agent(_instance_mutex: InstanceMutex, show_settings: bool) -> Result<(), String> {
         let (settings, _) = load_settings();
-        let _ = set_start_with_windows(settings.start_with_windows);
+        if let Ok(exe) = std::env::current_exe() {
+            if !is_dev_build_exe(&exe) {
+                let _ = set_start_with_windows(settings.start_with_windows);
+            }
+        }
         apply_settings(&settings);
         let _tray_host = TrayHost::install()?;
 
@@ -2012,7 +2249,8 @@ mod windows_app {
         if hook.is_null() {
             return Err("Could not install the low-level keyboard hook.".into());
         }
-        let _hook_guard = HookGuard(hook);
+        HOOK_HANDLE.with(|cell| cell.set(hook));
+        let _hook_guard = HookGuard;
 
         if show_settings {
             show_main_window();
@@ -2074,12 +2312,8 @@ mod windows_app {
     }
 
     fn activate_existing_settings_window() {
-        let title: Vec<u16> = SETTINGS_WINDOW_TITLE
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
         for _ in 0..20 {
-            let hwnd = unsafe { FindWindowW(null_mut(), title.as_ptr()) };
+            let hwnd = find_rustspace_ui_window();
             if !hwnd.is_null() {
                 unsafe {
                     ShowWindow(hwnd, SW_RESTORE);
@@ -2106,5 +2340,454 @@ fn main() {
     if let Err(error) = windows_app::run() {
         windows_app::show_error(&error);
         std::process::exit(1);
+    }
+}
+
+#[cfg(any(windows, test))]
+mod core_logic {
+    pub const VK_SPACE: u32 = 0x20;
+    const VK_SHIFT: u32 = 0x10;
+    const VK_CONTROL: u32 = 0x11;
+    const VK_MENU: u32 = 0x12;
+    const VK_LWIN: u32 = 0x5b;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Modifiers {
+        pub ctrl: bool,
+        pub alt: bool,
+        pub shift: bool,
+        pub win: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct TapBinding {
+        pub output: u32,
+        pub modifiers: Modifiers,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct HeldOutput {
+        output: u32,
+        modifiers: Modifiers,
+    }
+
+    pub fn is_modifier_key(vk: u32) -> bool {
+        matches!(vk, 0x10 | 0x11 | 0x12 | 0x5b | 0x5c | 0xa0..=0xa5)
+    }
+
+    pub struct HookState {
+        space_held: bool,
+        space_used: bool,
+        space_blocked: bool,
+        held_outputs: [Option<HeldOutput>; 256],
+        synthetic_mod_counts: [u16; 4], // [ctrl, alt, shift, win]
+        physical_mod_vks: [bool; 256],
+    }
+
+    impl HookState {
+        pub const fn new() -> Self {
+            Self {
+                space_held: false,
+                space_used: false,
+                space_blocked: false,
+                held_outputs: [None; 256],
+                synthetic_mod_counts: [0; 4],
+                physical_mod_vks: [false; 256],
+            }
+        }
+
+        pub fn has_active_keys(&self) -> bool {
+            self.space_held || self.held_outputs.iter().any(Option::is_some)
+        }
+
+        fn is_physical_mod_held(&self, mod_idx: usize) -> bool {
+            match mod_idx {
+                0 => {
+                    self.physical_mod_vks[0x11]
+                        || self.physical_mod_vks[0xa2]
+                        || self.physical_mod_vks[0xa3]
+                }
+                1 => {
+                    self.physical_mod_vks[0x12]
+                        || self.physical_mod_vks[0xa4]
+                        || self.physical_mod_vks[0xa5]
+                }
+                2 => {
+                    self.physical_mod_vks[0x10]
+                        || self.physical_mod_vks[0xa0]
+                        || self.physical_mod_vks[0xa1]
+                }
+                3 => self.physical_mod_vks[0x5b] || self.physical_mod_vks[0x5c],
+                _ => false,
+            }
+        }
+
+        fn emit_chord_down(&mut self, binding: TapBinding, out: &mut Vec<(u32, bool)>) {
+            let mods = [
+                (binding.modifiers.ctrl, 0usize, VK_CONTROL),
+                (binding.modifiers.alt, 1usize, VK_MENU),
+                (binding.modifiers.shift, 2usize, VK_SHIFT),
+                (binding.modifiers.win, 3usize, VK_LWIN),
+            ];
+            for (want, idx, vk) in mods {
+                if want {
+                    self.synthetic_mod_counts[idx] =
+                        self.synthetic_mod_counts[idx].saturating_add(1);
+                    if self.synthetic_mod_counts[idx] == 1 && !self.is_physical_mod_held(idx) {
+                        out.push((vk, false));
+                    }
+                }
+            }
+            out.push((binding.output, false));
+        }
+
+        fn emit_chord_up(&mut self, held: HeldOutput, out: &mut Vec<(u32, bool)>) {
+            out.push((held.output, true));
+            let mods = [
+                (held.modifiers.win, 3usize, VK_LWIN),
+                (held.modifiers.shift, 2usize, VK_SHIFT),
+                (held.modifiers.alt, 1usize, VK_MENU),
+                (held.modifiers.ctrl, 0usize, VK_CONTROL),
+            ];
+            for (want, idx, vk) in mods {
+                if want {
+                    self.synthetic_mod_counts[idx] =
+                        self.synthetic_mod_counts[idx].saturating_sub(1);
+                    if self.synthetic_mod_counts[idx] == 0 && !self.is_physical_mod_held(idx) {
+                        out.push((vk, true));
+                    }
+                }
+            }
+        }
+
+        /// Processes a physical key event. Returns `true` if the hook should swallow the event.
+        pub fn handle_key<F>(
+            &mut self,
+            vk: u32,
+            down: bool,
+            enabled: bool,
+            lookup: F,
+            out: &mut Vec<(u32, bool)>,
+        ) -> bool
+        where
+            F: FnOnce(u32) -> Option<TapBinding>,
+        {
+            if vk > 255 {
+                return false;
+            }
+            let index = vk as usize;
+            if is_modifier_key(vk) {
+                self.physical_mod_vks[index] = down;
+            }
+
+            if vk == VK_SPACE {
+                if down {
+                    let new_press = !self.space_held;
+                    if !enabled && new_press {
+                        return false;
+                    }
+                    if new_press {
+                        self.space_used = false;
+                        self.space_blocked = false;
+                    }
+                    self.space_held = true;
+                } else {
+                    if !self.space_held {
+                        return false;
+                    }
+                    if self.space_blocked {
+                        out.push((VK_SPACE, true));
+                    } else if !self.space_used {
+                        out.push((VK_SPACE, false));
+                        out.push((VK_SPACE, true));
+                    }
+                    self.space_held = false;
+                    self.space_used = false;
+                    self.space_blocked = false;
+                }
+                return true;
+            }
+
+            // Always release previously remapped keys on key-up even if `space_blocked` is true.
+            if !down {
+                if let Some(held) = self.held_outputs[index].take() {
+                    self.emit_chord_up(held, out);
+                    return true;
+                }
+                return false;
+            }
+
+            if self.space_blocked {
+                return false;
+            }
+
+            if let Some(prior) = self.held_outputs[index] {
+                out.push((prior.output, false));
+                return true;
+            }
+
+            if self.space_held {
+                let binding = if enabled { lookup(vk) } else { None };
+                if let Some(binding) = binding {
+                    self.space_used = true;
+                    self.held_outputs[index] = Some(HeldOutput {
+                        output: binding.output,
+                        modifiers: binding.modifiers,
+                    });
+                    self.emit_chord_down(binding, out);
+                    return true;
+                } else if !is_modifier_key(vk) && !self.space_used {
+                    self.space_used = true;
+                    self.space_blocked = true;
+                    out.push((VK_SPACE, false));
+                    out.push((vk, false));
+                    return true;
+                }
+            }
+
+            false
+        }
+
+        pub fn release_all(&mut self, out: &mut Vec<(u32, bool)>) {
+            for index in 0..256 {
+                if let Some(held) = self.held_outputs[index].take() {
+                    self.emit_chord_up(held, out);
+                }
+            }
+            if self.space_held {
+                if self.space_blocked {
+                    out.push((VK_SPACE, true));
+                } else if !self.space_used {
+                    out.push((VK_SPACE, false));
+                    out.push((VK_SPACE, true));
+                }
+            }
+            self.space_held = false;
+            self.space_used = false;
+            self.space_blocked = false;
+            self.synthetic_mod_counts = [0; 4];
+            self.physical_mod_vks = [false; 256];
+        }
+
+        #[cfg(test)]
+        pub fn reconcile_stuck_keys<F>(&mut self, is_down: F, out: &mut Vec<(u32, bool)>)
+        where
+            F: Fn(u32) -> bool,
+        {
+            for vk in [
+                0x10u32, 0x11, 0x12, 0x5b, 0x5c, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5,
+            ] {
+                if self.physical_mod_vks[vk as usize] && !is_down(vk) {
+                    self.physical_mod_vks[vk as usize] = false;
+                }
+            }
+            for index in 0..256 {
+                if self.held_outputs[index].is_some() && !is_down(index as u32) {
+                    if let Some(held) = self.held_outputs[index].take() {
+                        self.emit_chord_up(held, out);
+                    }
+                }
+            }
+            if self.space_held && !is_down(VK_SPACE) {
+                if self.space_blocked {
+                    out.push((VK_SPACE, true));
+                }
+                self.space_held = false;
+                self.space_used = false;
+                self.space_blocked = false;
+            }
+        }
+    }
+
+    pub fn sha256_hex(data: &[u8]) -> String {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        let mut padded = Vec::with_capacity(data.len() + 72);
+        padded.extend_from_slice(data);
+        padded.push(0x80);
+        while padded.len() % 64 != 56 {
+            padded.push(0);
+        }
+        padded.extend_from_slice(&bit_len.to_be_bytes());
+
+        for chunk in padded.chunks_exact(64) {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[i * 4],
+                    chunk[i * 4 + 1],
+                    chunk[i * 4 + 2],
+                    chunk[i * 4 + 3],
+                ]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let temp1 = hh
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let temp2 = s0.wrapping_add(maj);
+
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(temp1);
+                d = c;
+                c = b;
+                b = a;
+                a = temp1.wrapping_add(temp2);
+            }
+            let vals = [a, b, c, d, e, f, g, hh];
+            for (slot, val) in h.iter_mut().zip(vals) {
+                *slot = slot.wrapping_add(val);
+            }
+        }
+
+        let mut out = String::with_capacity(64);
+        for word in h {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{word:08x}");
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::core_logic::{HookState, Modifiers, TapBinding, VK_SPACE, sha256_hex};
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn tap_space_sends_space_on_release() {
+        let mut state = HookState::new();
+        let mut out = Vec::new();
+        assert!(state.handle_key(VK_SPACE, true, true, |_| None, &mut out));
+        assert!(out.is_empty());
+        assert!(state.handle_key(VK_SPACE, false, true, |_| None, &mut out));
+        assert_eq!(out, vec![(VK_SPACE, false), (VK_SPACE, true)]);
+    }
+
+    #[test]
+    fn overlapping_chords_keep_shared_modifiers_held() {
+        let mut state = HookState::new();
+        let mut out = Vec::new();
+        let win_ctrl = Modifiers {
+            ctrl: true,
+            win: true,
+            ..Modifiers::default()
+        };
+        let lookup = |vk| match vk {
+            0x41 => Some(TapBinding {
+                output: 0x31,
+                modifiers: win_ctrl,
+            }),
+            0x53 => Some(TapBinding {
+                output: 0x32,
+                modifiers: win_ctrl,
+            }),
+            _ => None,
+        };
+        state.handle_key(VK_SPACE, true, true, lookup, &mut out);
+        state.handle_key(0x41, true, true, lookup, &mut out);
+        assert_eq!(out, vec![(0x11, false), (0x5b, false), (0x31, false)]);
+        out.clear();
+
+        // Press S while A is still held: should NOT re-press Ctrl/Win
+        state.handle_key(0x53, true, true, lookup, &mut out);
+        assert_eq!(out, vec![(0x32, false)]);
+        out.clear();
+
+        // Release A while S is still held: should NOT release Ctrl/Win yet
+        state.handle_key(0x41, false, true, lookup, &mut out);
+        assert_eq!(out, vec![(0x31, true)]);
+        out.clear();
+
+        // Release S: now Ctrl/Win should release
+        state.handle_key(0x53, false, true, lookup, &mut out);
+        assert_eq!(out, vec![(0x32, true), (0x5b, true), (0x11, true)]);
+    }
+
+    #[test]
+    fn held_output_releases_even_when_space_blocked() {
+        let mut state = HookState::new();
+        let mut out = Vec::new();
+        let left = TapBinding {
+            output: 0x25,
+            modifiers: Modifiers::default(),
+        };
+        // Hold Space + H, release Space while holding H
+        state.handle_key(VK_SPACE, true, true, |_| Some(left), &mut out);
+        state.handle_key(0x48, true, true, |_| Some(left), &mut out);
+        state.handle_key(VK_SPACE, false, true, |_| Some(left), &mut out);
+        out.clear();
+
+        // Press Space + unmapped T -> sets space_blocked = true
+        state.handle_key(VK_SPACE, true, true, |_| None, &mut out);
+        state.handle_key(0x54, true, true, |_| None, &mut out);
+        out.clear();
+
+        // Releasing H must still send Left key-up!
+        assert!(state.handle_key(0x48, false, true, |_| None, &mut out));
+        assert_eq!(out, vec![(0x25, true)]);
+    }
+
+    #[test]
+    fn reconcile_clears_stuck_keys_after_missed_keyup() {
+        let mut state = HookState::new();
+        let mut out = Vec::new();
+        let binding = TapBinding {
+            output: 0x25,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        };
+        state.handle_key(VK_SPACE, true, true, |_| Some(binding), &mut out);
+        state.handle_key(0x48, true, true, |_| Some(binding), &mut out);
+        out.clear();
+
+        // Simulate elevated window / lock screen eating all key-ups
+        state.reconcile_stuck_keys(|_| false, &mut out);
+        assert_eq!(out, vec![(0x25, true), (0x11, true)]);
+        assert!(!state.has_active_keys());
     }
 }

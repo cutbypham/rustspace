@@ -44,3 +44,4 @@ Name: "{autodesktop}\RustSpace"; Filename: "{app}\rustspace.exe"; AppUserModelID
 
 [Run]
 Filename: "{app}\rustspace.exe"; Description: "Launch RustSpace"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\rustspace.exe"; Parameters: "--background"; Flags: nowait skipifnotsilent
