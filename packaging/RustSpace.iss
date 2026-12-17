@@ -1,6 +1,6 @@
 #define MyAppName "RustSpace"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.2"
+  #define MyAppVersion "0.2.3"
 #endif
 #define MyAppPublisher "Cut By Pham"
 #define MyAppURL "https://github.com/cutbypham/rustspace"

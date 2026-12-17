@@ -16,7 +16,7 @@ mod windows_app {
     use std::path::PathBuf;
     use std::process::Command;
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc::{self, Receiver, TryRecvError};
     use std::sync::{Arc, OnceLock, RwLock};
     use std::time::Duration;
@@ -120,6 +120,8 @@ mod windows_app {
         enabled: bool,
         #[serde(default = "default_enabled")]
         start_with_windows: bool,
+        #[serde(default = "default_space_hold_delay_ms")]
+        space_hold_delay_ms: u32,
         #[serde(default)]
         theme: AppTheme,
         #[serde(default = "default_bindings")]
@@ -151,6 +153,13 @@ mod windows_app {
 
     fn default_enabled() -> bool {
         true
+    }
+
+    const DEFAULT_SPACE_HOLD_DELAY_MS: u32 = 100;
+    const MAX_SPACE_HOLD_DELAY_MS: u32 = 300;
+
+    fn default_space_hold_delay_ms() -> u32 {
+        DEFAULT_SPACE_HOLD_DELAY_MS
     }
 
     fn default_bindings() -> Vec<Binding> {
@@ -247,6 +256,7 @@ mod windows_app {
         Settings {
             enabled: true,
             start_with_windows: true,
+            space_hold_delay_ms: DEFAULT_SPACE_HOLD_DELAY_MS,
             theme: AppTheme::Light,
             bindings: default_bindings(),
         }
@@ -568,6 +578,7 @@ mod windows_app {
         if settings.bindings.is_empty() {
             settings.bindings = default_bindings();
         }
+        settings.space_hold_delay_ms = settings.space_hold_delay_ms.min(MAX_SPACE_HOLD_DELAY_MS);
         let valid: HashSet<u32> = key_choices().into_iter().map(|key| key.vk).collect();
         if settings.bindings.iter().any(|binding| {
             binding.input == VK_SPACE
@@ -672,6 +683,7 @@ mod windows_app {
     }
 
     static ENABLED: AtomicBool = AtomicBool::new(true);
+    static SPACE_HOLD_DELAY_MS: AtomicU32 = AtomicU32::new(DEFAULT_SPACE_HOLD_DELAY_MS);
 
     fn apply_settings(settings: &Settings) {
         if let Ok(mut map) = mapping_store().write() {
@@ -681,6 +693,7 @@ mod windows_app {
             }
         }
         ENABLED.store(settings.enabled, Ordering::Relaxed);
+        SPACE_HOLD_DELAY_MS.store(settings.space_hold_delay_ms, Ordering::Relaxed);
     }
 
     struct RustSpaceApp {
@@ -941,6 +954,20 @@ mod windows_app {
                                 AppTheme::Dark => AppTheme::Light,
                             };
                         }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Space hold delay");
+                        ui.add(
+                            egui::Slider::new(
+                                &mut self.settings.space_hold_delay_ms,
+                                0..=MAX_SPACE_HOLD_DELAY_MS,
+                            )
+                            .step_by(10.0)
+                            .suffix(" ms"),
+                        )
+                        .on_hover_text(
+                            "Hold Space this long before shortcuts activate. Increase the delay to avoid accidental shortcuts while typing; set it to 0 for instant activation.",
+                        );
                     });
 
                     if !duplicates.is_empty() {
@@ -1365,6 +1392,8 @@ mod windows_app {
 
     static mut SPACE_HELD: bool = false;
     static mut SPACE_USED: bool = false;
+    static mut SPACE_BLOCKED: bool = false;
+    static mut SPACE_DOWN_TIME: Dword = 0;
     static mut HELD_OUTPUTS: [Option<HeldOutput>; 256] = [None; 256];
 
     fn keyboard_input(vk: u32, key_up: bool) -> Input {
@@ -1480,6 +1509,8 @@ mod windows_app {
                 unsafe {
                     if !SPACE_HELD {
                         SPACE_USED = false;
+                        SPACE_BLOCKED = false;
+                        SPACE_DOWN_TIME = event.time;
                     }
                     SPACE_HELD = true;
                 }
@@ -1490,6 +1521,7 @@ mod windows_app {
                 }
                 let tap = unsafe {
                     SPACE_HELD = false;
+                    SPACE_BLOCKED = false;
                     !SPACE_USED
                 };
                 if tap {
@@ -1511,12 +1543,23 @@ mod windows_app {
                 }
                 return 1;
             }
-            if ENABLED.load(Ordering::Relaxed) && unsafe { SPACE_HELD } {
+            if ENABLED.load(Ordering::Relaxed) && unsafe { SPACE_HELD && !SPACE_BLOCKED } {
                 let binding = mapping_store()
                     .read()
                     .ok()
                     .and_then(|map| map.get(&vk).copied());
                 if let Some(binding) = binding {
+                    let held_ms = event.time.wrapping_sub(unsafe { SPACE_DOWN_TIME });
+                    let hold_delay = SPACE_HOLD_DELAY_MS.load(Ordering::Relaxed);
+                    if !unsafe { SPACE_USED } && held_ms < hold_delay {
+                        unsafe {
+                            SPACE_USED = true;
+                            SPACE_BLOCKED = true;
+                            send_key(VK_SPACE, false);
+                            send_key(VK_SPACE, true);
+                        }
+                        return unsafe { CallNextHookEx(null_mut(), code, w_param, l_param) };
+                    }
                     unsafe {
                         SPACE_USED = true;
                         HELD_OUTPUTS[index] = Some(HeldOutput {
@@ -1754,6 +1797,7 @@ mod windows_app {
                 }
                 SPACE_HELD = false;
                 SPACE_USED = false;
+                SPACE_BLOCKED = false;
                 UnhookWindowsHookEx(self.0);
             }
         }
