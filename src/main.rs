@@ -16,7 +16,7 @@ mod windows_app {
     use std::path::PathBuf;
     use std::process::Command;
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, TryRecvError};
     use std::sync::{Arc, OnceLock, RwLock};
     use std::time::Duration;
@@ -36,10 +36,9 @@ mod windows_app {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, GetCursorPos, HICON, KillTimer, LR_DEFAULTCOLOR,
-        MF_STRING, RegisterClassW, SetForegroundWindow, SetTimer, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
-        WM_TIMER, WNDCLASSW,
+        DestroyIcon, DestroyMenu, DestroyWindow, GetCursorPos, HICON, LR_DEFAULTCOLOR, MF_STRING,
+        RegisterClassW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+        WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
     };
 
     type Bool = i32;
@@ -121,8 +120,6 @@ mod windows_app {
         enabled: bool,
         #[serde(default = "default_enabled")]
         start_with_windows: bool,
-        #[serde(default = "default_space_hold_delay_ms")]
-        space_hold_delay_ms: u32,
         #[serde(default)]
         theme: AppTheme,
         #[serde(default = "default_bindings")]
@@ -154,13 +151,6 @@ mod windows_app {
 
     fn default_enabled() -> bool {
         true
-    }
-
-    const DEFAULT_SPACE_HOLD_DELAY_MS: u32 = 20;
-    const MAX_SPACE_HOLD_DELAY_MS: u32 = 100;
-
-    fn default_space_hold_delay_ms() -> u32 {
-        DEFAULT_SPACE_HOLD_DELAY_MS
     }
 
     fn default_bindings() -> Vec<Binding> {
@@ -257,7 +247,6 @@ mod windows_app {
         Settings {
             enabled: true,
             start_with_windows: true,
-            space_hold_delay_ms: DEFAULT_SPACE_HOLD_DELAY_MS,
             theme: AppTheme::Light,
             bindings: default_bindings(),
         }
@@ -579,7 +568,6 @@ mod windows_app {
         if settings.bindings.is_empty() {
             settings.bindings = default_bindings();
         }
-        settings.space_hold_delay_ms = settings.space_hold_delay_ms.min(MAX_SPACE_HOLD_DELAY_MS);
         let valid: HashSet<u32> = key_choices().into_iter().map(|key| key.vk).collect();
         if settings.bindings.iter().any(|binding| {
             binding.input == VK_SPACE
@@ -684,7 +672,6 @@ mod windows_app {
     }
 
     static ENABLED: AtomicBool = AtomicBool::new(true);
-    static SPACE_HOLD_DELAY_MS: AtomicU32 = AtomicU32::new(DEFAULT_SPACE_HOLD_DELAY_MS);
 
     fn apply_settings(settings: &Settings) {
         if let Ok(mut map) = mapping_store().write() {
@@ -694,7 +681,6 @@ mod windows_app {
             }
         }
         ENABLED.store(settings.enabled, Ordering::Relaxed);
-        SPACE_HOLD_DELAY_MS.store(settings.space_hold_delay_ms, Ordering::Relaxed);
     }
 
     struct RustSpaceApp {
@@ -956,21 +942,6 @@ mod windows_app {
                             };
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Space hold delay");
-                        ui.add(
-                            egui::Slider::new(
-                                &mut self.settings.space_hold_delay_ms,
-                                0..=MAX_SPACE_HOLD_DELAY_MS,
-                            )
-                            .step_by(5.0)
-                            .suffix(" ms"),
-                        )
-                        .on_hover_text(
-                            "Mapped keys pressed before this hold threshold are buffered. Releasing Space early replays them as normal typing. Set to 0 for immediate shortcuts.",
-                        );
-                    });
-
                     if !duplicates.is_empty() {
                         let names = duplicates
                             .iter()
@@ -1367,12 +1338,6 @@ mod windows_app {
         modifiers: Modifiers,
     }
 
-    #[derive(Clone, Copy)]
-    struct BufferedKeyEvent {
-        vk: u32,
-        key_up: bool,
-    }
-
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetWindowsHookExW(
@@ -1400,19 +1365,7 @@ mod windows_app {
     static mut SPACE_HELD: bool = false;
     static mut SPACE_USED: bool = false;
     static mut SPACE_BLOCKED: bool = false;
-    static mut SPACE_LAYER_ACTIVE: bool = false;
-    static mut SPACE_DOWN_TIME: Dword = 0;
     static mut HELD_OUTPUTS: [Option<HeldOutput>; 256] = [None; 256];
-    const MAX_BUFFERED_KEY_EVENTS: usize = 64;
-    const SPACE_HOLD_TIMER_ID_BASE: usize = 0x5253_0000;
-    static mut BUFFERED_KEY_EVENTS: [Option<BufferedKeyEvent>; MAX_BUFFERED_KEY_EVENTS] =
-        [None; MAX_BUFFERED_KEY_EVENTS];
-    static mut BUFFERED_KEY_EVENT_COUNT: usize = 0;
-    static mut PENDING_KEYS: [bool; 256] = [false; 256];
-    static mut PENDING_BINDINGS: [Option<Binding>; 256] = [None; 256];
-    static mut TRAY_TIMER_HWND: HWND = null_mut();
-    static mut SPACE_HOLD_TIMER_SEQUENCE: usize = 0;
-    static mut ACTIVE_SPACE_HOLD_TIMER_ID: usize = 0;
 
     fn keyboard_input(vk: u32, key_up: bool) -> Input {
         Input {
@@ -1497,147 +1450,6 @@ mod windows_app {
         }
     }
 
-    unsafe fn kill_space_hold_timer() {
-        let hwnd = unsafe { TRAY_TIMER_HWND };
-        let timer_id = unsafe { ACTIVE_SPACE_HOLD_TIMER_ID };
-        if !hwnd.is_null() && timer_id != 0 {
-            unsafe {
-                KillTimer(hwnd, timer_id);
-            }
-        }
-        unsafe {
-            ACTIVE_SPACE_HOLD_TIMER_ID = 0;
-        }
-    }
-
-    unsafe fn start_space_hold_timer(delay_ms: u32) {
-        let hwnd = unsafe { TRAY_TIMER_HWND };
-        if hwnd.is_null() {
-            return;
-        }
-        unsafe {
-            kill_space_hold_timer();
-            SPACE_HOLD_TIMER_SEQUENCE = SPACE_HOLD_TIMER_SEQUENCE.wrapping_add(1);
-            if SPACE_HOLD_TIMER_SEQUENCE == 0 {
-                SPACE_HOLD_TIMER_SEQUENCE = 1;
-            }
-            let requested_id = SPACE_HOLD_TIMER_ID_BASE.wrapping_add(SPACE_HOLD_TIMER_SEQUENCE);
-            let timer_id = SetTimer(hwnd, requested_id, delay_ms, None);
-            if timer_id != 0 {
-                ACTIVE_SPACE_HOLD_TIMER_ID = timer_id;
-            }
-        }
-    }
-
-    unsafe fn clear_buffered_keys() {
-        let count = unsafe { BUFFERED_KEY_EVENT_COUNT };
-        for index in 0..count {
-            unsafe {
-                BUFFERED_KEY_EVENTS[index] = None;
-            }
-        }
-        unsafe {
-            BUFFERED_KEY_EVENT_COUNT = 0;
-        }
-        for index in 0..256 {
-            unsafe {
-                PENDING_KEYS[index] = false;
-                PENDING_BINDINGS[index] = None;
-            }
-        }
-    }
-
-    unsafe fn buffer_key_event(vk: u32, key_up: bool, binding: Option<Binding>) -> bool {
-        let count = unsafe { BUFFERED_KEY_EVENT_COUNT };
-        if count >= MAX_BUFFERED_KEY_EVENTS {
-            return false;
-        }
-        unsafe {
-            BUFFERED_KEY_EVENTS[count] = Some(BufferedKeyEvent { vk, key_up });
-            BUFFERED_KEY_EVENT_COUNT = count + 1;
-            if key_up {
-                PENDING_KEYS[vk as usize] = false;
-            } else {
-                PENDING_KEYS[vk as usize] = true;
-                if binding.is_some() {
-                    PENDING_BINDINGS[vk as usize] = binding;
-                }
-            }
-        }
-        true
-    }
-
-    unsafe fn replay_buffered_keys_as_typing(current_event: Option<BufferedKeyEvent>) {
-        unsafe {
-            SPACE_BLOCKED = true;
-            SPACE_USED = true;
-            SPACE_LAYER_ACTIVE = false;
-            kill_space_hold_timer();
-            send_key(VK_SPACE, false);
-            let count = BUFFERED_KEY_EVENT_COUNT;
-            for index in 0..count {
-                if let Some(event) = BUFFERED_KEY_EVENTS[index] {
-                    send_key(event.vk, event.key_up);
-                }
-            }
-            if let Some(event) = current_event {
-                send_key(event.vk, event.key_up);
-            }
-            clear_buffered_keys();
-        }
-    }
-
-    unsafe fn activate_space_layer() {
-        if !ENABLED.load(Ordering::Relaxed)
-            || !unsafe { SPACE_HELD }
-            || unsafe { SPACE_BLOCKED || SPACE_LAYER_ACTIVE }
-        {
-            return;
-        }
-        unsafe {
-            kill_space_hold_timer();
-            SPACE_LAYER_ACTIVE = true;
-            let count = BUFFERED_KEY_EVENT_COUNT;
-            for event_index in 0..count {
-                if let Some(event) = BUFFERED_KEY_EVENTS[event_index] {
-                    let key_index = event.vk as usize;
-                    if event.key_up {
-                        let held = HELD_OUTPUTS[key_index];
-                        HELD_OUTPUTS[key_index] = None;
-                        if let Some(held) = held {
-                            send_chord_up(held);
-                        }
-                    } else if let Some(binding) = PENDING_BINDINGS[key_index] {
-                        SPACE_USED = true;
-                        if let Some(prior) = HELD_OUTPUTS[key_index] {
-                            send_key(prior.output, false);
-                        } else {
-                            HELD_OUTPUTS[key_index] = Some(HeldOutput {
-                                output: binding.output,
-                                modifiers: binding.modifiers,
-                            });
-                            send_chord_down(binding);
-                        }
-                    }
-                }
-            }
-            clear_buffered_keys();
-        }
-    }
-
-    unsafe fn maybe_activate_space_layer(event_time: Dword) {
-        let waiting_for_hold = unsafe { SPACE_HELD && !SPACE_BLOCKED && !SPACE_LAYER_ACTIVE };
-        if !waiting_for_hold {
-            return;
-        }
-        let held_ms = event_time.wrapping_sub(unsafe { SPACE_DOWN_TIME });
-        if held_ms >= SPACE_HOLD_DELAY_MS.load(Ordering::Relaxed) {
-            unsafe {
-                activate_space_layer();
-            }
-        }
-    }
-
     fn is_modifier_key(vk: u32) -> bool {
         matches!(vk, 0x10 | 0x11 | 0x12 | 0x5b | 0x5c | 0xa0..=0xa5)
     }
@@ -1674,23 +1486,8 @@ mod windows_app {
                     if new_press {
                         SPACE_USED = false;
                         SPACE_BLOCKED = false;
-                        SPACE_LAYER_ACTIVE = false;
-                        SPACE_DOWN_TIME = event.time;
-                        clear_buffered_keys();
                     }
                     SPACE_HELD = true;
-                }
-                if new_press {
-                    let hold_delay = SPACE_HOLD_DELAY_MS.load(Ordering::Relaxed);
-                    if hold_delay == 0 {
-                        unsafe {
-                            activate_space_layer();
-                        }
-                    } else {
-                        unsafe {
-                            start_space_hold_timer(hold_delay);
-                        }
-                    }
                 }
             } else {
                 let was_held = unsafe { SPACE_HELD };
@@ -1698,66 +1495,26 @@ mod windows_app {
                     return unsafe { CallNextHookEx(null_mut(), code, w_param, l_param) };
                 }
                 unsafe {
-                    maybe_activate_space_layer(event.time);
                     if SPACE_BLOCKED {
-                        send_key(VK_SPACE, true);
-                    } else if !SPACE_LAYER_ACTIVE && BUFFERED_KEY_EVENT_COUNT > 0 {
-                        replay_buffered_keys_as_typing(None);
                         send_key(VK_SPACE, true);
                     } else if !SPACE_USED {
                         send_key(VK_SPACE, false);
                         send_key(VK_SPACE, true);
                     }
-                    kill_space_hold_timer();
                     SPACE_HELD = false;
                     SPACE_USED = false;
                     SPACE_BLOCKED = false;
-                    SPACE_LAYER_ACTIVE = false;
-                    clear_buffered_keys();
                 }
             }
             return 1;
         }
 
         let index = vk as usize;
-        if up
-            && unsafe { SPACE_HELD && !SPACE_BLOCKED && !SPACE_LAYER_ACTIVE && PENDING_KEYS[index] }
-        {
-            let buffered = unsafe { buffer_key_event(vk, true, None) };
-            if !buffered {
-                unsafe {
-                    replay_buffered_keys_as_typing(Some(BufferedKeyEvent { vk, key_up: true }));
-                }
-                return 1;
-            }
-            unsafe {
-                maybe_activate_space_layer(event.time);
-            }
-            return 1;
-        }
-
-        unsafe {
-            maybe_activate_space_layer(event.time);
-        }
         if unsafe { SPACE_BLOCKED } {
             return unsafe { CallNextHookEx(null_mut(), code, w_param, l_param) };
         }
 
         if down {
-            if unsafe { SPACE_HELD && !SPACE_LAYER_ACTIVE && PENDING_KEYS[index] } {
-                let buffered = unsafe { buffer_key_event(vk, false, None) };
-                if !buffered {
-                    unsafe {
-                        replay_buffered_keys_as_typing(Some(BufferedKeyEvent {
-                            vk,
-                            key_up: false,
-                        }));
-                    }
-                    return 1;
-                }
-                return 1;
-            }
-
             let prior = unsafe { HELD_OUTPUTS[index] };
             if let Some(prior) = prior {
                 unsafe {
@@ -1765,7 +1522,7 @@ mod windows_app {
                 }
                 return 1;
             }
-            if unsafe { SPACE_HELD && !SPACE_BLOCKED } {
+            if unsafe { SPACE_HELD } {
                 let binding = if ENABLED.load(Ordering::Relaxed) {
                     mapping_store()
                         .read()
@@ -1775,34 +1532,20 @@ mod windows_app {
                     None
                 };
                 if let Some(binding) = binding {
-                    if unsafe { SPACE_LAYER_ACTIVE } {
-                        unsafe {
-                            SPACE_USED = true;
-                            HELD_OUTPUTS[index] = Some(HeldOutput {
-                                output: binding.output,
-                                modifiers: binding.modifiers,
-                            });
-                            send_chord_down(binding);
-                        }
-                    } else {
-                        let buffered = unsafe { buffer_key_event(vk, false, Some(binding)) };
-                        if !buffered {
-                            unsafe {
-                                replay_buffered_keys_as_typing(Some(BufferedKeyEvent {
-                                    vk,
-                                    key_up: false,
-                                }));
-                            }
-                            return 1;
-                        }
+                    unsafe {
+                        SPACE_USED = true;
+                        HELD_OUTPUTS[index] = Some(HeldOutput {
+                            output: binding.output,
+                            modifiers: binding.modifiers,
+                        });
+                        send_chord_down(binding);
                     }
                     return 1;
                 } else if !is_modifier_key(vk) && !unsafe { SPACE_USED } {
                     unsafe {
-                        replay_buffered_keys_as_typing(Some(BufferedKeyEvent {
-                            vk,
-                            key_up: false,
-                        }));
+                        SPACE_USED = true;
+                        SPACE_BLOCKED = true;
+                        send_events(&[(VK_SPACE, false), (vk, false)]);
                     }
                     return 1;
                 }
@@ -1883,15 +1626,6 @@ mod windows_app {
         _w_param: WPARAM,
         l_param: LPARAM,
     ) -> LRESULT {
-        let active_timer_id = unsafe { ACTIVE_SPACE_HOLD_TIMER_ID };
-        if message == WM_TIMER && active_timer_id != 0 && _w_param == active_timer_id {
-            unsafe {
-                KillTimer(hwnd, active_timer_id);
-                ACTIVE_SPACE_HOLD_TIMER_ID = 0;
-                activate_space_layer();
-            }
-            return 0;
-        }
         if message == TRAY_MESSAGE {
             match l_param as u32 & 0xffff {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT => show_main_window(),
@@ -1979,7 +1713,6 @@ mod windows_app {
             unsafe {
                 data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
                 Shell_NotifyIconW(NIM_SETVERSION, &data);
-                TRAY_TIMER_HWND = hwnd;
             }
             Ok(Self { hwnd, data, icon })
         }
@@ -1988,8 +1721,6 @@ mod windows_app {
     impl Drop for TrayHost {
         fn drop(&mut self) {
             unsafe {
-                kill_space_hold_timer();
-                TRAY_TIMER_HWND = null_mut();
                 Shell_NotifyIconW(NIM_DELETE, &self.data);
                 DestroyWindow(self.hwnd);
                 DestroyIcon(self.icon);
@@ -2032,7 +1763,6 @@ mod windows_app {
             // SAFETY: this guard owns the hook and all hook state is confined to
             // the thread that owns the UI event loop.
             unsafe {
-                kill_space_hold_timer();
                 for index in 0..256 {
                     let held = HELD_OUTPUTS[index];
                     HELD_OUTPUTS[index] = None;
@@ -2043,9 +1773,6 @@ mod windows_app {
                 if SPACE_HELD {
                     if SPACE_BLOCKED {
                         send_key(VK_SPACE, true);
-                    } else if BUFFERED_KEY_EVENT_COUNT > 0 && !SPACE_LAYER_ACTIVE {
-                        replay_buffered_keys_as_typing(None);
-                        send_key(VK_SPACE, true);
                     } else if !SPACE_USED {
                         send_key(VK_SPACE, false);
                         send_key(VK_SPACE, true);
@@ -2054,8 +1781,6 @@ mod windows_app {
                 SPACE_HELD = false;
                 SPACE_USED = false;
                 SPACE_BLOCKED = false;
-                SPACE_LAYER_ACTIVE = false;
-                clear_buffered_keys();
                 UnhookWindowsHookEx(self.0);
             }
         }
