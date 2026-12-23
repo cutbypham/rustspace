@@ -4,6 +4,8 @@ RustSpace is a Windows-only keyboard utility. The latest Windows installer is pu
 
 RustSpace is a Windows keyboard utility inspired by [TouchCursor](https://github.com/martin-stone/touchcursor/). Hold **Space** to use the home-row navigation layer; tap Space by itself to type a space.
 
+![RustSpace keyboard layout](assets/screenshot.png)
+
 ## Features
 
 The Windows app runs a background process for the global keyboard hook and notification-area icon. It opens the settings window only when you launch RustSpace or choose Open from the tray. Hold Space to activate the key layer; tap Space alone to type a space. The default bindings are:
