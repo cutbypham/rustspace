@@ -67,9 +67,20 @@ mod windows_app {
     const WM_SYSKEYDOWN: Uint = 0x0104;
     const WM_SYSKEYUP: Uint = 0x0105;
     const LLKHF_INJECTED: Dword = 0x10;
+    const INPUT_MOUSE: Dword = 0;
     const INPUT_KEYBOARD: Dword = 1;
     const KEYEVENTF_EXTENDEDKEY: Dword = 0x0001;
     const KEYEVENTF_KEYUP: Dword = 0x0002;
+    const MOUSEEVENTF_LEFTDOWN: Dword = 0x0002;
+    const MOUSEEVENTF_LEFTUP: Dword = 0x0004;
+    const MOUSEEVENTF_RIGHTDOWN: Dword = 0x0008;
+    const MOUSEEVENTF_RIGHTUP: Dword = 0x0010;
+    const MOUSEEVENTF_MIDDLEDOWN: Dword = 0x0020;
+    const MOUSEEVENTF_MIDDLEUP: Dword = 0x0040;
+    const MOUSEEVENTF_XDOWN: Dword = 0x0080;
+    const MOUSEEVENTF_XUP: Dword = 0x0100;
+    const XBUTTON1: Dword = 0x0001;
+    const XBUTTON2: Dword = 0x0002;
     const MAPVK_VK_TO_VSC: Uint = 0;
     const WM_NULL: u32 = 0x0000;
     const WM_TIMER: u32 = 0x0113;
@@ -83,6 +94,11 @@ mod windows_app {
     const MOVEFILE_REPLACE_EXISTING: Dword = 0x0001;
     const MOVEFILE_WRITE_THROUGH: Dword = 0x0008;
 
+    const VK_LBUTTON: u32 = 0x01;
+    const VK_RBUTTON: u32 = 0x02;
+    const VK_MBUTTON: u32 = 0x04;
+    const VK_XBUTTON1: u32 = 0x05;
+    const VK_XBUTTON2: u32 = 0x06;
     const VK_SPACE: u32 = 0x20;
     const VK_BACK: u32 = 0x08;
     const VK_TAB: u32 = 0x09;
@@ -337,7 +353,93 @@ mod windows_app {
                 label: format!("F{}", vk - 0x6f),
             });
         }
+        for (vk, label) in [
+            (VK_LBUTTON, "Left Click"),
+            (VK_RBUTTON, "Right Click"),
+            (VK_MBUTTON, "Middle Click"),
+            (VK_XBUTTON1, "Mouse Back"),
+            (VK_XBUTTON2, "Mouse Forward"),
+        ] {
+            keys.push(KeyChoice {
+                vk,
+                label: label.to_string(),
+            });
+        }
         keys
+    }
+
+    fn is_mouse_button_vk(vk: u32) -> bool {
+        matches!(
+            vk,
+            VK_LBUTTON | VK_RBUTTON | VK_MBUTTON | VK_XBUTTON1 | VK_XBUTTON2
+        )
+    }
+
+    fn short_key_label(keys: &[KeyChoice], vk: u32) -> String {
+        match vk {
+            VK_LEFT => "←".into(),
+            VK_RIGHT => "→".into(),
+            VK_UP => "↑".into(),
+            VK_DOWN => "↓".into(),
+            VK_BACK => "⌫".into(),
+            VK_DELETE => "Del".into(),
+            VK_INSERT => "Ins".into(),
+            VK_HOME => "Hm".into(),
+            VK_END => "End".into(),
+            VK_PRIOR => "PgU".into(),
+            VK_NEXT => "PgD".into(),
+            VK_RETURN => "↵".into(),
+            VK_TAB => "Tab".into(),
+            VK_ESCAPE => "Esc".into(),
+            VK_SPACE => "Spc".into(),
+            VK_SNAPSHOT => "Prt".into(),
+            VK_LBUTTON => "LMB".into(),
+            VK_RBUTTON => "RMB".into(),
+            VK_MBUTTON => "MMB".into(),
+            VK_XBUTTON1 => "M4".into(),
+            VK_XBUTTON2 => "M5".into(),
+            _ => key_label(keys, vk),
+        }
+    }
+
+    fn short_binding_legend(keys: &[KeyChoice], binding: &Binding) -> String {
+        let mut s = String::new();
+        if binding.modifiers.ctrl {
+            s.push('^');
+        }
+        if binding.modifiers.alt {
+            s.push('!');
+        }
+        if binding.modifiers.shift {
+            s.push('+');
+        }
+        if binding.modifiers.win {
+            s.push('W');
+        }
+        s.push_str(&short_key_label(keys, binding.output));
+        s
+    }
+
+    fn format_binding_summary(keys: &[KeyChoice], binding: &Binding) -> String {
+        let mut parts = Vec::new();
+        if binding.modifiers.ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if binding.modifiers.alt {
+            parts.push("Alt".to_string());
+        }
+        if binding.modifiers.shift {
+            parts.push("Shift".to_string());
+        }
+        if binding.modifiers.win {
+            parts.push("Win".to_string());
+        }
+        parts.push(key_label(keys, binding.output));
+        format!(
+            "Space + {} -> {}",
+            key_label(keys, binding.input),
+            parts.join("+")
+        )
     }
 
     fn key_label(keys: &[KeyChoice], vk: u32) -> String {
@@ -427,81 +529,22 @@ mod windows_app {
         }
     }
 
-    fn key_picker(
-        ui: &mut egui::Ui,
-        id: (&'static str, usize),
-        selected: &mut u32,
-        choices: &[KeyChoice],
-        source_only: bool,
-        capture_active: bool,
-        duplicate: bool,
-        column_width: f32,
-        palette: &UiPalette,
-    ) -> (bool, bool) {
-        let mut capture_clicked = false;
-        let mut menu_open = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let label = if capture_active {
-                "Press key…".to_string()
-            } else {
-                key_label(choices, *selected)
-            };
-            let mut button = egui::Button::selectable(capture_active, label);
-            if duplicate {
-                button = button.stroke(egui::Stroke::new(1.5, palette.warning));
-            }
-            let button_width = (column_width - 24.0).max(70.0);
-            let response = ui
-                .add_sized([button_width, 23.0], button)
-                .on_hover_text("Click, then press a physical key to capture");
-            if response.clicked() {
-                capture_clicked = true;
-            }
-
-            let menu = egui::ComboBox::from_id_salt(("key_menu", id.0, id.1))
-                .width(24.0)
-                .selected_text("")
-                .show_ui(ui, |ui| {
-                    let typed_vk = ui.ctx().input(|input| {
-                        input.events.iter().find_map(|event| match event {
-                            egui::Event::Key {
-                                key,
-                                pressed: true,
-                                repeat: false,
-                                ..
-                            } => egui_key_to_vk(*key).filter(|vk| {
-                                !matches!(
-                                    *vk,
-                                    VK_ESCAPE
-                                        | VK_RETURN
-                                        | VK_TAB
-                                        | VK_LEFT
-                                        | VK_UP
-                                        | VK_RIGHT
-                                        | VK_DOWN
-                                )
-                            }),
-                            _ => None,
-                        })
-                    });
-                    for key in choices
-                        .iter()
-                        .filter(|key| !source_only || key.vk != VK_SPACE)
-                    {
-                        let response = ui.selectable_value(selected, key.vk, &key.label);
-                        if typed_vk == Some(key.vk) {
-                            response.request_focus();
-                        }
-                    }
-                });
-            menu_open = menu.inner.is_some();
-        });
-        (capture_clicked, menu_open)
-    }
-
     struct UiPalette {
+        bg: egui::Color32,
+        surface: egui::Color32,
+        subtle: egui::Color32,
+        border: egui::Color32,
+        text: egui::Color32,
         muted: egui::Color32,
+        accent: egui::Color32,
+        accent_fg: egui::Color32,
+        ring: egui::Color32,
+        ring_soft: egui::Color32,
+        kb_mapped: egui::Color32,
+        kb_mapped_border: egui::Color32,
+        kb_mapped_text: egui::Color32,
+        kb_space: egui::Color32,
+        kb_space_fg: egui::Color32,
         success: egui::Color32,
         warning: egui::Color32,
         error: egui::Color32,
@@ -511,16 +554,44 @@ mod windows_app {
         let rgb = egui::Color32::from_rgb;
         match theme {
             AppTheme::Light => UiPalette {
-                muted: rgb(91, 107, 133),
-                success: rgb(0, 132, 94),
-                warning: rgb(176, 77, 0),
-                error: rgb(179, 38, 30),
+                bg: rgb(250, 250, 250),
+                surface: rgb(255, 255, 255),
+                subtle: rgb(241, 242, 245),
+                border: rgb(228, 230, 235),
+                text: rgb(22, 24, 29),
+                muted: rgb(107, 114, 128),
+                accent: rgb(24, 24, 27),
+                accent_fg: rgb(255, 255, 255),
+                ring: rgb(37, 99, 235),
+                ring_soft: rgb(232, 240, 254),
+                kb_mapped: rgb(232, 240, 254),
+                kb_mapped_border: rgb(147, 180, 245),
+                kb_mapped_text: rgb(29, 78, 216),
+                kb_space: rgb(24, 24, 27),
+                kb_space_fg: rgb(255, 255, 255),
+                success: rgb(22, 163, 74),
+                warning: rgb(180, 83, 9),
+                error: rgb(220, 38, 38),
             },
             AppTheme::Dark => UiPalette {
-                muted: rgb(170, 181, 202),
-                success: rgb(101, 220, 174),
-                warning: rgb(255, 183, 105),
-                error: rgb(255, 180, 171),
+                bg: rgb(17, 18, 21),
+                surface: rgb(24, 26, 31),
+                subtle: rgb(34, 37, 44),
+                border: rgb(44, 48, 56),
+                text: rgb(243, 244, 246),
+                muted: rgb(156, 163, 175),
+                accent: rgb(243, 244, 246),
+                accent_fg: rgb(17, 18, 21),
+                ring: rgb(96, 165, 250),
+                ring_soft: rgb(29, 41, 61),
+                kb_mapped: rgb(27, 40, 64),
+                kb_mapped_border: rgb(59, 102, 176),
+                kb_mapped_text: rgb(147, 197, 253),
+                kb_space: rgb(229, 231, 235),
+                kb_space_fg: rgb(17, 18, 21),
+                success: rgb(74, 222, 128),
+                warning: rgb(251, 191, 36),
+                error: rgb(248, 113, 113),
             },
         }
     }
@@ -530,11 +601,14 @@ mod windows_app {
             AppTheme::Light => egui::Theme::Light,
             AppTheme::Dark => egui::Theme::Dark,
         };
+        let palette = ui_palette(theme);
         let mut style = ctx.style_of(egui_theme).as_ref().clone();
-        style.spacing.item_spacing = egui::vec2(6.0, 3.0);
-        style.spacing.button_padding = egui::vec2(6.0, 1.0);
-        style.spacing.interact_size = egui::vec2(34.0, 19.0);
-        style.spacing.combo_height = 22.0;
+        style.visuals.panel_fill = palette.bg;
+        style.visuals.window_fill = palette.surface;
+        style.visuals.extreme_bg_color = palette.subtle;
+        style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+        style.spacing.button_padding = egui::vec2(8.0, 3.0);
+        style.spacing.interact_size = egui::vec2(34.0, 22.0);
         ctx.set_style_of(egui_theme, style);
         ctx.set_theme(egui_theme);
     }
@@ -606,6 +680,7 @@ mod windows_app {
         let original_len = settings.bindings.len();
         settings.bindings.retain(|binding| {
             binding.input != VK_SPACE
+                && !is_mouse_button_vk(binding.input)
                 && valid.contains(&binding.input)
                 && valid.contains(&binding.output)
         });
@@ -672,6 +747,7 @@ mod windows_app {
         let valid: HashSet<u32> = key_choices().into_iter().map(|key| key.vk).collect();
         settings.bindings.retain(|binding| {
             binding.input != VK_SPACE
+                && !is_mouse_button_vk(binding.input)
                 && valid.contains(&binding.input)
                 && valid.contains(&binding.output)
         });
@@ -847,17 +923,157 @@ mod windows_app {
         choices: Vec<KeyChoice>,
         notice: String,
         is_error: bool,
-        capture_target: Option<(usize, BindingPart)>,
-        scroll_to_bottom: bool,
+        selected_key: Option<u32>,
+        capturing: bool,
+        picker_open: bool,
+        picker_search: String,
         update_receiver: Option<Receiver<Result<UpdateResult, String>>>,
         update_status: Option<String>,
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum BindingPart {
-        Input,
-        Output,
-    }
+    const QWERTY_ROWS: &[&[(&str, Option<u32>, f32)]] = &[
+        &[
+            ("Esc", Some(VK_ESCAPE), 1.15),
+            ("F1", Some(0x70), 1.0),
+            ("F2", Some(0x71), 1.0),
+            ("F3", Some(0x72), 1.0),
+            ("F4", Some(0x73), 1.0),
+            ("F5", Some(0x74), 1.0),
+            ("F6", Some(0x75), 1.0),
+            ("F7", Some(0x76), 1.0),
+            ("F8", Some(0x77), 1.0),
+            ("F9", Some(0x78), 1.0),
+            ("F10", Some(0x79), 1.0),
+            ("F11", Some(0x7a), 1.0),
+            ("F12", Some(0x7b), 1.0),
+            ("PgU", Some(VK_PRIOR), 1.1),
+            ("PgD", Some(VK_NEXT), 1.1),
+        ],
+        &[
+            ("`", Some(0xc0), 1.0),
+            ("1", Some(0x31), 1.0),
+            ("2", Some(0x32), 1.0),
+            ("3", Some(0x33), 1.0),
+            ("4", Some(0x34), 1.0),
+            ("5", Some(0x35), 1.0),
+            ("6", Some(0x36), 1.0),
+            ("7", Some(0x37), 1.0),
+            ("8", Some(0x38), 1.0),
+            ("9", Some(0x39), 1.0),
+            ("0", Some(0x30), 1.0),
+            ("-", Some(0xbd), 1.0),
+            ("=", Some(0xbb), 1.0),
+            ("⌫", Some(VK_BACK), 1.8),
+            ("Ins", Some(VK_INSERT), 1.2),
+        ],
+        &[
+            ("Tab", Some(VK_TAB), 1.4),
+            ("Q", Some(0x51), 1.0),
+            ("W", Some(0x57), 1.0),
+            ("E", Some(0x45), 1.0),
+            ("R", Some(0x52), 1.0),
+            ("T", Some(0x54), 1.0),
+            ("Y", Some(0x59), 1.0),
+            ("U", Some(0x55), 1.0),
+            ("I", Some(0x49), 1.0),
+            ("O", Some(0x4f), 1.0),
+            ("P", Some(0x50), 1.0),
+            ("[", Some(0xdb), 1.0),
+            ("]", Some(0xdd), 1.0),
+            ("\\", Some(0xdc), 1.4),
+            ("Del", Some(VK_DELETE), 1.2),
+        ],
+        &[
+            ("Caps", None, 1.7),
+            ("A", Some(0x41), 1.0),
+            ("S", Some(0x53), 1.0),
+            ("D", Some(0x44), 1.0),
+            ("F", Some(0x46), 1.0),
+            ("G", Some(0x47), 1.0),
+            ("H", Some(0x48), 1.0),
+            ("J", Some(0x4a), 1.0),
+            ("K", Some(0x4b), 1.0),
+            ("L", Some(0x4c), 1.0),
+            (";", Some(0xba), 1.0),
+            ("'", Some(0xde), 1.0),
+            ("Enter", Some(VK_RETURN), 2.1),
+            ("Hom", Some(VK_HOME), 1.2),
+        ],
+        &[
+            ("Shift", None, 2.2),
+            ("Z", Some(0x5a), 1.0),
+            ("X", Some(0x58), 1.0),
+            ("C", Some(0x43), 1.0),
+            ("V", Some(0x56), 1.0),
+            ("B", Some(0x42), 1.0),
+            ("N", Some(0x4e), 1.0),
+            ("M", Some(0x4d), 1.0),
+            (",", Some(0xbc), 1.0),
+            (".", Some(0xbe), 1.0),
+            ("/", Some(0xbf), 1.0),
+            ("↑", Some(VK_UP), 1.2),
+            ("End", Some(VK_END), 1.2),
+        ],
+        &[
+            ("Ctrl", None, 1.3),
+            ("Win", None, 1.1),
+            ("Alt", None, 1.1),
+            ("SPACE", Some(VK_SPACE), 6.5),
+            ("Alt", None, 1.1),
+            ("←", Some(VK_LEFT), 1.1),
+            ("↓", Some(VK_DOWN), 1.1),
+            ("→", Some(VK_RIGHT), 1.1),
+        ],
+    ];
+
+    const KEY_GROUPS: &[(&str, &[u32])] = &[
+        (
+            "Navigation",
+            &[
+                VK_LEFT, VK_DOWN, VK_UP, VK_RIGHT, VK_HOME, VK_END, VK_PRIOR, VK_NEXT,
+            ],
+        ),
+        (
+            "Editing",
+            &[
+                VK_BACK,
+                VK_DELETE,
+                VK_INSERT,
+                VK_TAB,
+                VK_RETURN,
+                VK_ESCAPE,
+                VK_SPACE,
+                VK_SNAPSHOT,
+            ],
+        ),
+        (
+            "Letters",
+            &[
+                0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e,
+                0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a,
+            ],
+        ),
+        (
+            "Numbers",
+            &[0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30],
+        ),
+        (
+            "Function",
+            &[
+                0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b,
+            ],
+        ),
+        (
+            "Symbols",
+            &[
+                0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xdb, 0xdc, 0xdd, 0xde,
+            ],
+        ),
+        (
+            "Mouse",
+            &[VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2],
+        ),
+    ];
 
     impl RustSpaceApp {
         fn new(settings: Settings, saved_settings: Settings, notice: Option<String>) -> Self {
@@ -865,10 +1081,12 @@ mod windows_app {
                 saved_settings,
                 settings,
                 choices: key_choices(),
-                notice: notice.unwrap_or_else(|| "Changes take effect when you save.".into()),
+                notice: notice.unwrap_or_default(),
                 is_error: false,
-                capture_target: None,
-                scroll_to_bottom: false,
+                selected_key: None,
+                capturing: false,
+                picker_open: false,
+                picker_search: String::new(),
                 update_receiver: None,
                 update_status: None,
             }
@@ -878,19 +1096,49 @@ mod windows_app {
             self.settings != self.saved_settings
         }
 
-        fn remove_duplicates(&mut self) {
-            let mut seen = HashSet::new();
+        fn binding_index(&self, input_vk: u32) -> Option<usize> {
             self.settings
                 .bindings
-                .retain(|binding| seen.insert(binding.input));
-            self.notice = "Duplicate trigger keys removed. Save to apply.".into();
+                .iter()
+                .position(|binding| binding.input == input_vk)
+        }
+
+        fn set_output_for_selected(&mut self, output_vk: u32) {
+            let Some(input_vk) = self.selected_key else {
+                return;
+            };
+            if let Some(index) = self.binding_index(input_vk) {
+                self.settings.bindings[index].output = output_vk;
+            } else {
+                self.settings.bindings.push(Binding {
+                    input: input_vk,
+                    output: output_vk,
+                    modifiers: Modifiers::default(),
+                });
+            }
+            self.capturing = false;
+            self.picker_open = false;
             self.is_error = false;
+            self.notice.clear();
+        }
+
+        fn remove_selected(&mut self) {
+            if let Some(input_vk) = self.selected_key {
+                self.settings
+                    .bindings
+                    .retain(|binding| binding.input != input_vk);
+            }
+            self.selected_key = None;
+            self.capturing = false;
+            self.picker_open = false;
+            self.is_error = false;
+            self.notice.clear();
         }
 
         fn capture_key(&mut self, ctx: &egui::Context) {
-            let Some((row, part)) = self.capture_target else {
+            if !self.capturing && !self.picker_open {
                 return;
-            };
+            }
             let event_key = ctx.input(|input| {
                 input.events.iter().find_map(|event| match event {
                     egui::Event::Key {
@@ -905,35 +1153,26 @@ mod windows_app {
             let Some(key) = event_key else {
                 return;
             };
-            if key == egui::Key::Escape {
-                self.capture_target = None;
+            if key == egui::Key::Escape && (self.picker_open || self.capturing) {
+                self.capturing = false;
+                self.picker_open = false;
+                return;
+            }
+            if !self.capturing {
                 return;
             }
             let Some(vk) = egui_key_to_vk(key) else {
                 return;
             };
-            if part == BindingPart::Input && vk == VK_SPACE {
-                self.notice = "Space is reserved as the layer key.".into();
-                self.is_error = true;
-                self.capture_target = None;
-                return;
-            }
             if !self.choices.iter().any(|choice| choice.vk == vk) {
                 return;
             }
-            if let Some(binding) = self.settings.bindings.get_mut(row) {
-                match part {
-                    BindingPart::Input => binding.input = vk,
-                    BindingPart::Output => binding.output = vk,
-                }
-                self.capture_target = None;
-                self.is_error = false;
-            }
+            self.set_output_for_selected(vk);
         }
 
         fn save(&mut self) {
             if has_duplicate_inputs(&self.settings.bindings) {
-                self.notice = "Each source key can only appear once.".into();
+                self.notice = "Duplicate trigger keys found.".into();
                 self.is_error = true;
                 return;
             }
@@ -947,18 +1186,15 @@ mod windows_app {
                         agent_result,
                     ) {
                         (Ok(()), Ok(())) => {
-                            self.notice = "Settings saved and applied.".into();
+                            self.notice.clear();
                             self.is_error = false;
                         }
                         (Err(error), _) => {
-                            self.notice = format!(
-                                "Settings saved, but startup could not be updated: {error}"
-                            );
+                            self.notice = format!("Saved, startup failed: {error}");
                             self.is_error = true;
                         }
                         (_, Err(error)) => {
-                            self.notice =
-                                format!("Settings saved, but could not be applied: {error}");
+                            self.notice = format!("Saved, apply failed: {error}");
                             self.is_error = true;
                         }
                     }
@@ -970,34 +1206,74 @@ mod windows_app {
             }
         }
 
-        fn add_binding(&mut self) {
-            let used: HashSet<u32> = self
-                .settings
-                .bindings
-                .iter()
-                .map(|binding| binding.input)
-                .collect();
-            if let Some(key) = self
-                .choices
-                .iter()
-                .find(|key| key.vk != VK_SPACE && !used.contains(&key.vk))
-            {
-                self.settings.bindings.push(Binding {
-                    input: key.vk,
-                    output: VK_UP,
-                    modifiers: Modifiers::default(),
-                });
-                self.scroll_to_bottom = true;
-            } else {
-                self.notice = "There are no unused source keys to add.".into();
-                self.is_error = true;
+        fn export_config(&mut self) {
+            let Some(path) = pick_config_file(true) else {
+                return;
+            };
+            match export_settings_to_file(&self.settings, &path) {
+                Ok(()) => {
+                    self.notice = "Config exported.".into();
+                    self.is_error = false;
+                }
+                Err(error) => {
+                    self.notice = error;
+                    self.is_error = true;
+                }
+            }
+        }
+
+        fn load_config(&mut self) {
+            let Some(path) = pick_config_file(false) else {
+                return;
+            };
+            match load_settings_from_file(&path) {
+                Ok((settings, dropped)) => {
+                    self.settings = settings;
+                    self.selected_key = None;
+                    self.capturing = false;
+                    self.picker_open = false;
+                    self.is_error = false;
+                    self.notice = if dropped > 0 {
+                        format!("Loaded (skipped {dropped} invalid) — click Save.")
+                    } else {
+                        "Loaded — click Save.".into()
+                    };
+                }
+                Err(error) => {
+                    self.notice = error;
+                    self.is_error = true;
+                }
+            }
+        }
+
+        fn toggle_enabled(&mut self) {
+            let enabled = !self.settings.enabled;
+            self.settings.enabled = enabled;
+            let mut persisted = self.saved_settings.clone();
+            persisted.enabled = enabled;
+            let save_result = save_settings(&persisted);
+            let agent_result = notify_agent_enabled(enabled);
+            match (save_result, agent_result) {
+                (Ok(()), Ok(())) => {
+                    self.saved_settings.enabled = enabled;
+                    self.is_error = false;
+                }
+                (Err(error), _) => {
+                    self.notice = format!("Could not save enable state: {error}");
+                    self.is_error = true;
+                }
+                (Ok(()), Err(error)) => {
+                    self.saved_settings.enabled = enabled;
+                    self.notice = error;
+                    self.is_error = true;
+                }
             }
         }
 
         fn check_for_updates(&mut self) {
             let (sender, receiver) = mpsc::channel();
             self.update_receiver = Some(receiver);
-            self.update_status = Some("Checking GitHub for updates…".into());
+            self.update_status = Some("Checking…".into());
             let context = GUI_CONTEXT.get().cloned();
             std::thread::spawn(move || {
                 let _ = sender.send(check_and_start_update());
@@ -1024,13 +1300,798 @@ mod windows_app {
             self.update_receiver = None;
             match result {
                 Ok(UpdateResult::UpToDate(version)) => {
-                    self.update_status = Some(format!("RustSpace {version} is up to date."));
+                    self.update_status = Some(format!("Up to date (v{version})"));
                 }
                 Ok(UpdateResult::InstallerStarted(version)) => {
-                    self.update_status = Some(format!("Installing RustSpace {version}…"));
+                    self.update_status = Some(format!("Installing v{version}…"));
                     exit_application();
                 }
-                Err(error) => self.update_status = Some(error),
+                Err(error) => {
+                    self.update_status = None;
+                    self.notice = error;
+                    self.is_error = true;
+                }
+            }
+        }
+
+        fn draw_header(&mut self, ui: &mut egui::Ui, palette: &UiPalette) {
+            egui::Frame::new()
+                .fill(palette.surface)
+                .inner_margin(egui::Margin::symmetric(20, 11))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("RustSpace")
+                                .size(15.0)
+                                .strong()
+                                .color(palette.text),
+                        );
+                        ui.add_space(6.0);
+                        let (dot_color, state_label) = if self.settings.enabled {
+                            (palette.success, "Active")
+                        } else {
+                            (palette.muted, "Paused")
+                        };
+                        draw_status_dot(ui, dot_color);
+                        ui.label(
+                            egui::RichText::new(state_label)
+                                .size(12.0)
+                                .color(palette.muted),
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if draw_toggle_switch(ui, self.settings.enabled, palette).clicked() {
+                                self.toggle_enabled();
+                            }
+                            ui.add_space(10.0);
+                            let theme_label = match self.settings.theme {
+                                AppTheme::Light => "Dark",
+                                AppTheme::Dark => "Light",
+                            };
+                            let theme_btn = egui::Button::new(
+                                egui::RichText::new(theme_label)
+                                    .size(12.0)
+                                    .color(palette.muted),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::new(1.0, palette.border))
+                            .corner_radius(egui::CornerRadius::same(6));
+                            if ui.add_sized([48.0, 24.0], theme_btn).clicked() {
+                                self.settings.theme = match self.settings.theme {
+                                    AppTheme::Light => AppTheme::Dark,
+                                    AppTheme::Dark => AppTheme::Light,
+                                };
+                            }
+                            ui.add_space(10.0);
+                            ui.checkbox(
+                                &mut self.settings.start_with_windows,
+                                egui::RichText::new("Start with Windows")
+                                    .size(12.0)
+                                    .color(palette.muted),
+                            );
+                        });
+                    });
+                });
+            let rect = ui.min_rect();
+            ui.painter().line_segment(
+                [rect.left_bottom(), rect.right_bottom()],
+                egui::Stroke::new(1.0, palette.border),
+            );
+        }
+
+        fn draw_keyboard_and_mouse(&mut self, ui: &mut egui::Ui, palette: &UiPalette) {
+            let by_input: HashMap<u32, Binding> = self
+                .settings
+                .bindings
+                .iter()
+                .map(|b| (b.input, *b))
+                .collect();
+            let used_mouse: HashSet<u32> = self
+                .settings
+                .bindings
+                .iter()
+                .map(|b| b.output)
+                .filter(|vk| is_mouse_button_vk(*vk))
+                .collect();
+            let selected_output = self
+                .selected_key
+                .and_then(|k| by_input.get(&k).map(|b| b.output));
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                let mouse_panel_width = 112.0;
+                let kb_width = (ui.available_width() - mouse_panel_width - 16.0).max(520.0);
+
+                ui.allocate_ui_with_layout(
+                    egui::vec2(kb_width, 306.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        let key_gap = 5.0;
+                        let key_h = 46.0;
+                        ui.spacing_mut().item_spacing.y = key_gap;
+                        for row in QWERTY_ROWS {
+                            let total_grow: f32 = row.iter().map(|(_, _, g)| *g).sum();
+                            let usable_w =
+                                kb_width - key_gap * (row.len().saturating_sub(1) as f32);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = key_gap;
+                                for &(label, bind_vk, grow) in *row {
+                                    let w = usable_w * (grow / total_grow);
+                                    let is_space = bind_vk == Some(VK_SPACE);
+                                    let mapped = bind_vk.and_then(|vk| by_input.get(&vk));
+                                    let is_selected =
+                                        bind_vk.is_some() && bind_vk == self.selected_key;
+
+                                    let (bg, border, fg) = if bind_vk.is_none() {
+                                        (palette.subtle, palette.border, palette.muted)
+                                    } else if is_space {
+                                        (palette.kb_space, palette.kb_space, palette.kb_space_fg)
+                                    } else if mapped.is_some() {
+                                        (
+                                            palette.kb_mapped,
+                                            if is_selected {
+                                                palette.ring
+                                            } else {
+                                                palette.kb_mapped_border
+                                            },
+                                            palette.kb_mapped_text,
+                                        )
+                                    } else {
+                                        (
+                                            palette.surface,
+                                            if is_selected {
+                                                palette.ring
+                                            } else {
+                                                palette.border
+                                            },
+                                            palette.text,
+                                        )
+                                    };
+
+                                    let sense = if bind_vk.is_some() && !is_space {
+                                        egui::Sense::click()
+                                    } else {
+                                        egui::Sense::hover()
+                                    };
+                                    let (rect, response) =
+                                        ui.allocate_exact_size(egui::vec2(w, key_h), sense);
+                                    if is_selected {
+                                        ui.painter().rect_stroke(
+                                            rect.expand(1.5),
+                                            egui::CornerRadius::same(8),
+                                            egui::Stroke::new(2.0, palette.ring_soft),
+                                            egui::StrokeKind::Outside,
+                                        );
+                                    }
+                                    ui.painter().rect(
+                                        rect,
+                                        egui::CornerRadius::same(7),
+                                        bg,
+                                        egui::Stroke::new(
+                                            if is_selected { 1.5 } else { 1.0 },
+                                            border,
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if let Some(binding) = mapped {
+                                        ui.painter().text(
+                                            egui::pos2(rect.center().x, rect.center().y - 7.5),
+                                            egui::Align2::CENTER_CENTER,
+                                            label,
+                                            egui::FontId::monospace(11.5),
+                                            fg,
+                                        );
+                                        let legend = short_binding_legend(&self.choices, binding);
+                                        ui.painter().text(
+                                            egui::pos2(rect.center().x, rect.center().y + 9.0),
+                                            egui::Align2::CENTER_CENTER,
+                                            legend,
+                                            egui::FontId::monospace(9.5),
+                                            fg,
+                                        );
+                                    } else {
+                                        ui.painter().text(
+                                            rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            label,
+                                            if is_space {
+                                                egui::FontId::proportional(11.5)
+                                            } else {
+                                                egui::FontId::monospace(11.0)
+                                            },
+                                            fg,
+                                        );
+                                    }
+
+                                    if let Some(vk) = bind_vk {
+                                        if !is_space {
+                                            let tip = if let Some(b) = mapped {
+                                                format_binding_summary(&self.choices, b)
+                                            } else {
+                                                format!(
+                                                    "Space + {} — click to select",
+                                                    key_label(&self.choices, vk)
+                                                )
+                                            };
+                                            let response = response
+                                                .on_hover_text(tip)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if response.clicked() {
+                                                self.selected_key = Some(vk);
+                                                self.capturing = false;
+                                                self.picker_open = false;
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    },
+                );
+
+                // Minimal Mouse UI
+                ui.allocate_ui_with_layout(
+                    egui::vec2(mouse_panel_width, 306.0),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        ui.add_space(60.0);
+                        let (body_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(102.0, 180.0), egui::Sense::hover());
+                        ui.painter().rect(
+                            body_rect,
+                            egui::CornerRadius::same(42),
+                            palette.surface,
+                            egui::Stroke::new(1.5, palette.border),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        let top_y = body_rect.top() + 10.0;
+                        let lmb_rect = egui::Rect::from_min_size(
+                            egui::pos2(body_rect.left() + 8.0, top_y),
+                            egui::vec2(33.0, 62.0),
+                        );
+                        let mmb_rect = egui::Rect::from_min_size(
+                            egui::pos2(body_rect.center().x - 9.0, top_y + 14.0),
+                            egui::vec2(18.0, 34.0),
+                        );
+                        let rmb_rect = egui::Rect::from_min_size(
+                            egui::pos2(body_rect.right() - 41.0, top_y),
+                            egui::vec2(33.0, 62.0),
+                        );
+                        let m5_rect = egui::Rect::from_min_size(
+                            egui::pos2(body_rect.left() + 14.0, body_rect.top() + 94.0),
+                            egui::vec2(74.0, 26.0),
+                        );
+                        let m4_rect = egui::Rect::from_min_size(
+                            egui::pos2(body_rect.left() + 14.0, body_rect.top() + 128.0),
+                            egui::vec2(74.0, 26.0),
+                        );
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(body_rect.left() + 10.0, body_rect.top() + 82.0),
+                                egui::pos2(body_rect.right() - 10.0, body_rect.top() + 82.0),
+                            ],
+                            egui::Stroke::new(1.0, palette.border),
+                        );
+
+                        for (vk, label, rect, radius, tip) in [
+                            (VK_LBUTTON, "LMB", lmb_rect, 18, "Left Click"),
+                            (VK_MBUTTON, "M", mmb_rect, 9, "Middle Click"),
+                            (VK_RBUTTON, "RMB", rmb_rect, 18, "Right Click"),
+                            (VK_XBUTTON2, "M5 Fwd", m5_rect, 6, "Mouse Forward"),
+                            (VK_XBUTTON1, "M4 Back", m4_rect, 6, "Mouse Back"),
+                        ] {
+                            let is_current = selected_output == Some(vk);
+                            let is_used = used_mouse.contains(&vk);
+                            let (bg, border, fg) = if is_current {
+                                (palette.kb_mapped, palette.ring, palette.kb_mapped_text)
+                            } else if is_used {
+                                (
+                                    palette.kb_mapped,
+                                    palette.kb_mapped_border,
+                                    palette.kb_mapped_text,
+                                )
+                            } else {
+                                (palette.subtle, palette.border, palette.muted)
+                            };
+                            let resp = ui
+                                .interact(
+                                    rect,
+                                    ui.scope_id().with(("mouse_ui", vk)),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_text(tip)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if is_current {
+                                ui.painter().rect_stroke(
+                                    rect.expand(1.5),
+                                    egui::CornerRadius::same(radius),
+                                    egui::Stroke::new(2.0, palette.ring_soft),
+                                    egui::StrokeKind::Outside,
+                                );
+                            }
+                            ui.painter().rect(
+                                rect,
+                                egui::CornerRadius::same(radius),
+                                bg,
+                                egui::Stroke::new(if is_current { 1.5 } else { 1.0 }, border),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                label,
+                                egui::FontId::monospace(if vk == VK_MBUTTON { 9.5 } else { 10.0 }),
+                                fg,
+                            );
+                            if resp.clicked() {
+                                if self.selected_key.is_some() {
+                                    self.set_output_for_selected(vk);
+                                } else {
+                                    self.notice =
+                                        "Select a keyboard key first, then click a mouse button."
+                                            .into();
+                                    self.is_error = false;
+                                }
+                            }
+                        }
+                    },
+                );
+            });
+        }
+
+        fn draw_editor_bar(&mut self, ui: &mut egui::Ui, palette: &UiPalette) {
+            egui::Frame::new()
+                .fill(palette.surface)
+                .stroke(egui::Stroke::new(1.0, palette.border))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_min_height(28.0);
+                    let Some(selected_vk) = self.selected_key else {
+                        let (msg, color) = if !self.notice.is_empty() {
+                            (
+                                self.notice.as_str(),
+                                if self.is_error {
+                                    palette.error
+                                } else {
+                                    palette.muted
+                                },
+                            )
+                        } else if let Some(status) = &self.update_status {
+                            (status.as_str(), palette.muted)
+                        } else {
+                            (
+                                "Click any key on the keyboard to view, add, or edit its shortcut.",
+                                palette.muted,
+                            )
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(msg).size(12.0).color(color));
+                        });
+                        return;
+                    };
+
+                    let existing_idx = self.binding_index(selected_vk);
+                    let trigger_text = format!("Space + {}", key_label(&self.choices, selected_vk));
+
+                    ui.horizontal(|ui| {
+                        let trig_frame = egui::Frame::new()
+                            .fill(palette.kb_mapped)
+                            .stroke(egui::Stroke::new(1.0, palette.kb_mapped_border))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 4));
+                        trig_frame.show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(trigger_text)
+                                    .monospace()
+                                    .strong()
+                                    .size(12.0)
+                                    .color(palette.kb_mapped_text),
+                            );
+                        });
+                        ui.label(egui::RichText::new("→").size(12.0).color(palette.muted));
+
+                        let mut mods = existing_idx
+                            .map(|i| self.settings.bindings[i].modifiers)
+                            .unwrap_or_default();
+                        let mut mods_changed = false;
+                        for (val, label) in [
+                            (&mut mods.ctrl, "Ctrl"),
+                            (&mut mods.alt, "Alt"),
+                            (&mut mods.shift, "Shift"),
+                            (&mut mods.win, "Win"),
+                        ] {
+                            let on = *val;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(label).size(12.0).color(if on {
+                                    palette.accent_fg
+                                } else {
+                                    palette.muted
+                                }),
+                            )
+                            .fill(if on {
+                                palette.accent
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                if on { palette.accent } else { palette.border },
+                            ))
+                            .corner_radius(egui::CornerRadius::same(5));
+                            if ui.add_enabled(existing_idx.is_some(), btn).clicked() {
+                                *val = !*val;
+                                mods_changed = true;
+                            }
+                        }
+                        if mods_changed {
+                            if let Some(i) = existing_idx {
+                                self.settings.bindings[i].modifiers = mods;
+                            }
+                        }
+
+                        ui.add_space(4.0);
+                        let out_text = if self.capturing {
+                            "Press key…".to_string()
+                        } else if let Some(i) = existing_idx {
+                            key_label(&self.choices, self.settings.bindings[i].output)
+                        } else {
+                            "Set key…".to_string()
+                        };
+                        let out_btn = egui::Button::new(
+                            egui::RichText::new(out_text).monospace().size(12.0).color(
+                                if self.capturing {
+                                    palette.ring
+                                } else if existing_idx.is_some() {
+                                    palette.text
+                                } else {
+                                    palette.muted
+                                },
+                            ),
+                        )
+                        .fill(if self.capturing {
+                            palette.ring_soft
+                        } else {
+                            palette.subtle
+                        })
+                        .stroke(egui::Stroke::new(
+                            if self.capturing { 1.5 } else { 1.0 },
+                            if self.capturing {
+                                palette.ring
+                            } else {
+                                palette.border
+                            },
+                        ))
+                        .corner_radius(egui::CornerRadius::same(6));
+                        if ui
+                            .add_sized([96.0, 26.0], out_btn)
+                            .on_hover_text("Click, then press a physical key")
+                            .clicked()
+                        {
+                            self.capturing = !self.capturing;
+                        }
+
+                        let picker_btn = egui::Button::new(
+                            egui::RichText::new("⋯").size(12.0).color(palette.muted),
+                        )
+                        .fill(palette.subtle)
+                        .stroke(egui::Stroke::new(1.0, palette.border))
+                        .corner_radius(egui::CornerRadius::same(6));
+                        if ui
+                            .add_sized([28.0, 26.0], picker_btn)
+                            .on_hover_text("Choose from key grid")
+                            .clicked()
+                        {
+                            self.capturing = false;
+                            self.picker_open = true;
+                            self.picker_search.clear();
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let done_btn = egui::Button::new(
+                                egui::RichText::new("Done").size(12.0).color(palette.muted),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::new(1.0, palette.border))
+                            .corner_radius(egui::CornerRadius::same(6));
+                            if ui.add_sized([50.0, 26.0], done_btn).clicked() {
+                                self.selected_key = None;
+                                self.capturing = false;
+                                self.picker_open = false;
+                            }
+                            if existing_idx.is_some() {
+                                let rm_btn = egui::Button::new(
+                                    egui::RichText::new("Remove")
+                                        .size(12.0)
+                                        .color(palette.error),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE);
+                                if ui.add(rm_btn).clicked() {
+                                    self.remove_selected();
+                                }
+                            }
+                        });
+                    });
+                });
+        }
+
+        fn draw_footer(&mut self, ui: &mut egui::Ui, palette: &UiPalette) {
+            let rect = ui.available_rect_before_wrap();
+            ui.painter().line_segment(
+                [rect.left_top(), rect.right_top()],
+                egui::Stroke::new(1.0, palette.border),
+            );
+            egui::Frame::new()
+                .fill(palette.surface)
+                .inner_margin(egui::Margin::symmetric(20, 10))
+                .show(ui, |ui| {
+                    let dirty = self.has_unsaved_changes();
+                    ui.horizontal(|ui| {
+                        let (dot_color, status_text, text_color) = if self.is_error {
+                            (palette.error, "Error", palette.error)
+                        } else if dirty {
+                            (palette.warning, "Unsaved", palette.warning)
+                        } else {
+                            (palette.success, "Saved", palette.muted)
+                        };
+                        draw_status_dot(ui, dot_color);
+                        ui.label(
+                            egui::RichText::new(status_text)
+                                .size(12.0)
+                                .strong()
+                                .color(text_color),
+                        );
+                        ui.label(egui::RichText::new("·").color(palette.muted));
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Export")
+                                        .size(12.0)
+                                        .color(palette.muted),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            self.export_config();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Load").size(12.0).color(palette.muted),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            self.load_config();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Reset").size(12.0).color(palette.muted),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            self.settings = default_settings();
+                            self.selected_key = None;
+                            self.capturing = false;
+                            self.picker_open = false;
+                            self.notice.clear();
+                            self.is_error = false;
+                        }
+                        if ui
+                            .add_enabled(
+                                self.update_receiver.is_none(),
+                                egui::Button::new(
+                                    egui::RichText::new("Update")
+                                        .size(12.0)
+                                        .color(palette.muted),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            self.check_for_updates();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Quit").size(12.0).color(palette.error),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            exit_application();
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let save_btn = egui::Button::new(
+                                egui::RichText::new("Save")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(palette.accent_fg),
+                            )
+                            .fill(palette.accent)
+                            .corner_radius(egui::CornerRadius::same(6));
+                            if ui.add_enabled(dirty, save_btn).clicked() {
+                                self.save();
+                            }
+                            if dirty {
+                                let discard_btn = egui::Button::new(
+                                    egui::RichText::new("Discard")
+                                        .size(12.0)
+                                        .color(palette.muted),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::new(1.0, palette.border))
+                                .corner_radius(egui::CornerRadius::same(6));
+                                if ui.add(discard_btn).clicked() {
+                                    self.settings = self.saved_settings.clone();
+                                    self.selected_key = None;
+                                    self.capturing = false;
+                                    self.picker_open = false;
+                                    self.notice.clear();
+                                    self.is_error = false;
+                                }
+                            }
+                        });
+                    });
+                });
+        }
+
+        fn draw_key_picker_modal(&mut self, ctx: &egui::Context, palette: &UiPalette) {
+            if !self.picker_open {
+                return;
+            }
+            let current_output = self
+                .selected_key
+                .and_then(|k| self.binding_index(k))
+                .map(|i| self.settings.bindings[i].output);
+            let mut close_modal = false;
+            let mut picked_vk = None;
+
+            egui::Area::new(egui::Id::unique("rustspace_picker_backdrop"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    let screen = ctx.content_rect();
+                    let resp = ui.allocate_rect(screen, egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(72));
+                    if resp.clicked() {
+                        close_modal = true;
+                    }
+                });
+
+            egui::Window::new("Choose output key")
+                .order(egui::Order::Tooltip)
+                .collapsible(false)
+                .resizable(false)
+                .fixed_size(egui::vec2(470.0, 320.0))
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.surface)
+                        .stroke(egui::Stroke::new(1.0, palette.border))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::same(14)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Choose output key")
+                                .strong()
+                                .size(13.0)
+                                .color(palette.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Esc").size(11.0).color(palette.muted),
+                                    )
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::new(1.0, palette.border))
+                                    .corner_radius(egui::CornerRadius::same(4)),
+                                )
+                                .clicked()
+                            {
+                                close_modal = true;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let search_resp = ui.add_sized(
+                        [ui.available_width(), 26.0],
+                        egui::TextEdit::singleline(&mut self.picker_search)
+                            .hint_text("Search (e.g. left, home, f5, mouse)…"),
+                    );
+                    if self.picker_search.is_empty() && !search_resp.has_focus() {
+                        search_resp.request_focus();
+                    }
+                    ui.add_space(8.0);
+                    let query = self.picker_search.trim().to_ascii_lowercase();
+                    egui::ScrollArea::vertical()
+                        .max_height(225.0)
+                        .show(ui, |ui| {
+                            for (group_name, vks) in KEY_GROUPS {
+                                let group_match = !query.is_empty()
+                                    && group_name.to_ascii_lowercase().contains(&query);
+                                let filtered: Vec<u32> = vks
+                                    .iter()
+                                    .copied()
+                                    .filter(|vk| {
+                                        if query.is_empty() || group_match {
+                                            return true;
+                                        }
+                                        key_label(&self.choices, *vk)
+                                            .to_ascii_lowercase()
+                                            .contains(&query)
+                                    })
+                                    .collect();
+                                if filtered.is_empty() {
+                                    continue;
+                                }
+                                ui.label(
+                                    egui::RichText::new(*group_name)
+                                        .size(11.5)
+                                        .color(palette.muted),
+                                );
+                                ui.add_space(2.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                                    for vk in filtered {
+                                        let is_cur = current_output == Some(vk);
+                                        let label = key_label(&self.choices, vk);
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new(label)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(if is_cur {
+                                                    palette.accent_fg
+                                                } else {
+                                                    palette.text
+                                                }),
+                                        )
+                                        .fill(if is_cur {
+                                            palette.accent
+                                        } else {
+                                            palette.subtle
+                                        })
+                                        .stroke(egui::Stroke::new(
+                                            1.0,
+                                            if is_cur {
+                                                palette.accent
+                                            } else {
+                                                palette.border
+                                            },
+                                        ))
+                                        .corner_radius(egui::CornerRadius::same(6));
+                                        if ui.add(btn).clicked() {
+                                            picked_vk = Some(vk);
+                                        }
+                                    }
+                                });
+                                ui.add_space(8.0);
+                            }
+                        });
+                });
+
+            if let Some(vk) = picked_vk {
+                self.set_output_for_selected(vk);
+            } else if close_modal {
+                self.picker_open = false;
             }
         }
     }
@@ -1054,337 +2115,34 @@ mod windows_app {
             self.capture_key(&ctx);
             apply_theme(&ctx, self.settings.theme);
             let palette = ui_palette(self.settings.theme);
-            let duplicates: Vec<u32> = {
-                let mut seen = HashSet::new();
-                self.settings
-                    .bindings
-                    .iter()
-                    .filter_map(|binding| {
-                        if seen.insert(binding.input) {
-                            None
-                        } else {
-                            Some(binding.input)
-                        }
-                    })
-                    .collect()
-            };
-            let duplicate_keys: HashSet<u32> = duplicates.iter().copied().collect();
 
-            ui.painter().rect_filled(
-                ui.max_rect(),
-                egui::CornerRadius::ZERO,
-                ui.visuals().panel_fill,
-            );
+            ui.painter()
+                .rect_filled(ui.max_rect(), egui::CornerRadius::ZERO, palette.bg);
             egui::Frame::central_panel(ui.style())
-                .fill(ui.visuals().panel_fill)
-                .inner_margin(egui::Margin::same(12))
+                .fill(palette.bg)
+                .inner_margin(egui::Margin::ZERO)
                 .show(ui, |ui| {
-                    let mut remove_row = None;
-                    ui.horizontal(|ui| {
-                        ui.heading("RustSpace");
-                        let (active_color, active_text) = if self.settings.enabled {
-                            (palette.success, "Active")
-                        } else {
-                            (palette.muted, "Disabled")
-                        };
-                        draw_status_dot(ui, active_color);
-                        ui.colored_label(active_color, active_text);
-                    });
-                    ui.label(
-                        "Hold Space, then press a source key to send its mapped key or shortcut.",
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let mut enabled = self.settings.enabled;
-                        if ui.checkbox(&mut enabled, "Enable RustSpace").changed() {
-                            self.settings.enabled = enabled;
-                            let mut persisted = self.saved_settings.clone();
-                            persisted.enabled = enabled;
-                            let save_result = save_settings(&persisted);
-                            let agent_result = notify_agent_enabled(enabled);
-                            match (save_result, agent_result) {
-                                (Ok(()), Ok(())) => {
-                                    self.saved_settings.enabled = enabled;
-                                    self.notice = "Enable setting saved and applied.".into();
-                                    self.is_error = false;
-                                }
-                                (Err(error), _) => {
-                                    self.notice = format!(
-                                        "Enable applied, but could not save to config.json: {error}"
-                                    );
-                                    self.is_error = true;
-                                }
-                                (Ok(()), Err(error)) => {
-                                    self.saved_settings.enabled = enabled;
-                                    self.notice = error;
-                                    self.is_error = true;
-                                }
-                            }
-                        }
-                        ui.checkbox(
-                            &mut self.settings.start_with_windows,
-                            "Start RustSpace with Windows",
-                        );
-                        let current_theme = match self.settings.theme {
-                            AppTheme::Light => "Light",
-                            AppTheme::Dark => "Dark",
-                        };
-                        if ui.button(current_theme).clicked() {
-                            self.settings.theme = match self.settings.theme {
-                                AppTheme::Light => AppTheme::Dark,
-                                AppTheme::Dark => AppTheme::Light,
-                            };
-                        }
-                    });
-                    if !duplicates.is_empty() {
-                        let names = duplicates
-                            .iter()
-                            .map(|key| key_label(&self.choices, *key))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        egui::Frame::new()
-                            .fill(if self.settings.theme == AppTheme::Light {
-                                egui::Color32::from_rgb(255, 248, 225)
-                            } else {
-                                egui::Color32::from_rgb(68, 48, 29)
-                            })
-                            .inner_margin(egui::Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("!").color(palette.warning));
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "Duplicate trigger key{}: {names}",
-                                            if duplicates.len() == 1 { "" } else { "s" }
-                                        ))
-                                        .color(palette.warning),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .link("Remove duplicates")
-                                                .on_hover_text(
-                                                    "Keep the first mapping for each trigger key",
-                                                )
-                                                .clicked()
-                                            {
-                                                self.remove_duplicates();
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-                    }
-
-                    ui.add_space(4.0);
-                    let mapping_max_height = (ui.available_height() - 100.0).clamp(180.0, 420.0);
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, true])
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                        )
-                        .max_height(mapping_max_height)
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    self.draw_header(ui, &palette);
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(20, 14))
                         .show(ui, |ui| {
-                            let row_width = ui.available_width();
-                            let cell_gap = 6.0;
-                            let cells_width = (row_width - cell_gap * 3.0 - 16.0).max(400.0);
-                            let remove_width = (cells_width * 0.10).clamp(58.0, 82.0);
-                            let modifiers_width = (cells_width - remove_width) * 0.34;
-                            let key_width = (cells_width - remove_width - modifiers_width) / 2.0;
-                            let table = egui::Grid::new("bindings_grid")
-                                .striped(true)
-                                .spacing(egui::vec2(cell_gap, 2.0))
-                                .num_columns(4)
-                                .show(ui, |ui| {
-                                    ui.add_sized(
-                                        [key_width, 22.0],
-                                        egui::Label::new("When holding Space"),
-                                    );
-                                    ui.add_sized(
-                                        [modifiers_width, 22.0],
-                                        egui::Label::new("Modifiers"),
-                                    );
-                                    ui.add_sized([key_width, 22.0], egui::Label::new("Send key"));
-                                    ui.add_sized([remove_width, 22.0], egui::Label::new(""));
-                                    ui.end_row();
-
-                                    for (index, binding) in
-                                        self.settings.bindings.iter_mut().enumerate()
-                                    {
-                                        let input_active = self.capture_target
-                                            == Some((index, BindingPart::Input));
-                                        let output_active = self.capture_target
-                                            == Some((index, BindingPart::Output));
-                                        let is_duplicate = duplicate_keys.contains(&binding.input);
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(key_width, 26.0),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                let (capture_clicked, menu_open) = key_picker(
-                                                    ui,
-                                                    ("source_key", index),
-                                                    &mut binding.input,
-                                                    &self.choices,
-                                                    true,
-                                                    input_active,
-                                                    is_duplicate,
-                                                    key_width,
-                                                    &palette,
-                                                );
-                                                if capture_clicked {
-                                                    self.capture_target =
-                                                        Some((index, BindingPart::Input));
-                                                    ctx.request_repaint();
-                                                }
-                                                if menu_open {
-                                                    self.capture_target = None;
-                                                }
-                                            },
-                                        );
-
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(modifiers_width, 26.0),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                let option_width = modifiers_width / 4.0;
-                                                modifier_checkbox(
-                                                    ui,
-                                                    option_width,
-                                                    &mut binding.modifiers.ctrl,
-                                                    "Ctrl",
-                                                );
-                                                modifier_checkbox(
-                                                    ui,
-                                                    option_width,
-                                                    &mut binding.modifiers.alt,
-                                                    "Alt",
-                                                );
-                                                modifier_checkbox(
-                                                    ui,
-                                                    option_width,
-                                                    &mut binding.modifiers.shift,
-                                                    "Shift",
-                                                );
-                                                modifier_checkbox(
-                                                    ui,
-                                                    option_width,
-                                                    &mut binding.modifiers.win,
-                                                    "Win",
-                                                );
-                                            },
-                                        );
-
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(key_width, 26.0),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                let (capture_clicked, menu_open) = key_picker(
-                                                    ui,
-                                                    ("output_key", index),
-                                                    &mut binding.output,
-                                                    &self.choices,
-                                                    false,
-                                                    output_active,
-                                                    false,
-                                                    key_width,
-                                                    &palette,
-                                                );
-                                                if capture_clicked {
-                                                    self.capture_target =
-                                                        Some((index, BindingPart::Output));
-                                                    ctx.request_repaint();
-                                                }
-                                                if menu_open {
-                                                    self.capture_target = None;
-                                                }
-                                            },
-                                        );
-
-                                        if ui
-                                            .add_sized(
-                                                [remove_width, 23.0],
-                                                egui::Button::new("Remove"),
-                                            )
-                                            .clicked()
-                                        {
-                                            remove_row = Some(index);
-                                        }
-                                        ui.end_row();
-                                    }
-                                });
-                            if self.scroll_to_bottom {
-                                table.response.scroll_to_me(Some(egui::Align::BOTTOM));
-                            }
+                            self.draw_keyboard_and_mouse(ui, &palette);
                         });
-                    self.scroll_to_bottom = false;
-                    if let Some(index) = remove_row {
-                        self.settings.bindings.remove(index);
-                        if let Some((row, part)) = self.capture_target {
-                            self.capture_target = match row.cmp(&index) {
-                                std::cmp::Ordering::Less => Some((row, part)),
-                                std::cmp::Ordering::Equal => None,
-                                std::cmp::Ordering::Greater => Some((row - 1, part)),
-                            };
-                        }
-                    }
-
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Add key").clicked() {
-                            self.add_binding();
-                        }
-                        if ui.button("Reset defaults").clicked() {
-                            self.settings = default_settings();
-                            self.capture_target = None;
-                            self.notice = "Default bindings restored. Save to apply them.".into();
-                            self.is_error = false;
-                        }
-                        if ui.button("Quit program").clicked() {
-                            exit_application();
-                        }
-                        if ui
-                            .add_enabled(
-                                self.update_receiver.is_none(),
-                                egui::Button::new("Check for updates"),
-                            )
-                            .clicked()
-                        {
-                            self.check_for_updates();
-                        }
-                        let can_save = self.has_unsaved_changes() && duplicates.is_empty();
-                        if ui
-                            .add_enabled(can_save, egui::Button::new("Save changes"))
-                            .clicked()
-                        {
-                            self.save();
-                        }
-                    });
-                    ui.add_space(4.0);
-                    let (status_color, status_text) = if self.has_unsaved_changes() {
-                        (palette.warning, "Unsaved changes")
-                    } else if self.is_error {
-                        (palette.error, "Needs attention")
-                    } else {
-                        (palette.success, "Saved and applied")
-                    };
-                    ui.horizontal(|ui| {
-                        draw_status_dot(ui, status_color);
-                        ui.colored_label(status_color, status_text);
-                    });
-                    ui.label("Settings are stored in %APPDATA%\\RustSpace\\config.json.");
-                    if let Some(status) = &self.update_status {
-                        ui.colored_label(palette.muted, status);
-                    }
-                    if !self.notice.is_empty() {
-                        let color = if self.is_error {
-                            palette.error
-                        } else {
-                            palette.muted
-                        };
-                        ui.colored_label(color, &self.notice);
-                    }
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 20,
+                            right: 20,
+                            top: 0,
+                            bottom: 14,
+                        })
+                        .show(ui, |ui| {
+                            self.draw_editor_bar(ui, &palette);
+                        });
+                    self.draw_footer(ui, &palette);
                 });
+
+            self.draw_key_picker_modal(&ctx, &palette);
         }
 
         fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1393,6 +2151,25 @@ mod windows_app {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
+    }
+
+    fn draw_toggle_switch(ui: &mut egui::Ui, on: bool, palette: &UiPalette) -> egui::Response {
+        let size = egui::vec2(36.0, 20.0);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let bg = if on { palette.success } else { palette.border };
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(10), bg);
+        let knob_x = if on {
+            rect.right() - 10.0
+        } else {
+            rect.left() + 10.0
+        };
+        ui.painter().circle_filled(
+            egui::pos2(knob_x, rect.center().y),
+            7.0,
+            egui::Color32::WHITE,
+        );
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
     fn draw_status_dot(ui: &mut egui::Ui, color: egui::Color32) {
@@ -1539,20 +2316,21 @@ mod windows_app {
         }
     }
 
-    fn modifier_checkbox(ui: &mut egui::Ui, width: f32, value: &mut bool, label: &str) {
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, 26.0),
-            egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Center),
-            |ui| {
-                ui.checkbox(value, label);
-            },
-        );
-    }
-
     #[repr(C)]
     struct KbdLlHookStruct {
         vk_code: Dword,
         scan_code: Dword,
+        flags: Dword,
+        time: Dword,
+        extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MouseInput {
+        dx: i32,
+        dy: i32,
+        mouse_data: Dword,
         flags: Dword,
         time: Dword,
         extra_info: usize,
@@ -1571,6 +2349,7 @@ mod windows_app {
     #[repr(C)]
     #[derive(Clone, Copy)]
     union InputData {
+        mouse: MouseInput,
         keyboard: KeyboardInput,
         #[cfg(target_pointer_width = "64")]
         padding: [usize; 4],
@@ -1597,6 +2376,131 @@ mod windows_app {
                 win: binding.modifiers.win,
             },
         }
+    }
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: Dword,
+        hwnd_owner: HWND,
+        h_instance: Hinstance,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: Dword,
+        n_filter_index: Dword,
+        lpstr_file: *mut u16,
+        n_max_file: Dword,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: Dword,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: Dword,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: LPARAM,
+        lpfn_hook: *const c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: Dword,
+        flags_ex: Dword,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> Bool;
+        fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> Bool;
+    }
+
+    const OFN_OVERWRITEPROMPT: Dword = 0x0002;
+    const OFN_NOCHANGEDIR: Dword = 0x0008;
+    const OFN_PATHMUSTEXIST: Dword = 0x0800;
+    const OFN_FILEMUSTEXIST: Dword = 0x1000;
+
+    fn pick_config_file(save: bool) -> Option<PathBuf> {
+        let mut file_buf = vec![0u16; 1024];
+        if save {
+            let default_name: Vec<u16> = "rustspace-config.json".encode_utf16().collect();
+            file_buf[..default_name.len()].copy_from_slice(&default_name);
+        }
+        let filter: Vec<u16> = "JSON files (*.json)\0*.json\0All files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let def_ext: Vec<u16> = "json\0".encode_utf16().collect();
+        let title: Vec<u16> = if save {
+            "Export RustSpace Config\0".encode_utf16().collect()
+        } else {
+            "Load RustSpace Config\0".encode_utf16().collect()
+        };
+        let flags = OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST
+            | if save {
+                OFN_OVERWRITEPROMPT
+            } else {
+                OFN_FILEMUSTEXIST
+            };
+        let mut ofn = OpenFileNameW {
+            l_struct_size: size_of::<OpenFileNameW>() as Dword,
+            hwnd_owner: null_mut(),
+            h_instance: null_mut(),
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as Dword,
+            lpstr_file_title: null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: title.as_ptr(),
+            flags,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: def_ext.as_ptr(),
+            l_cust_data: 0,
+            lpfn_hook: std::ptr::null(),
+            lp_template_name: std::ptr::null(),
+            pv_reserved: null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        let ok = unsafe {
+            if save {
+                GetSaveFileNameW(&mut ofn)
+            } else {
+                GetOpenFileNameW(&mut ofn)
+            }
+        };
+        if ok == 0 {
+            return None;
+        }
+        let end = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
+    }
+
+    fn export_settings_to_file(settings: &Settings, path: &Path) -> Result<(), String> {
+        let contents = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
+        write_file_atomic(path, &contents)
+            .map_err(|error| format!("Could not export config: {error}"))
+    }
+
+    fn load_settings_from_file(path: &Path) -> Result<(Settings, usize), String> {
+        let contents = std::fs::read_to_string(path)
+            .map_err(|error| format!("Could not read config file: {error}"))?;
+        let mut settings = serde_json::from_str::<Settings>(&contents)
+            .map_err(|error| format!("Invalid config JSON: {error}"))?;
+        let valid: HashSet<u32> = key_choices().into_iter().map(|key| key.vk).collect();
+        let original_len = settings.bindings.len();
+        settings.bindings.retain(|binding| {
+            binding.input != VK_SPACE
+                && !is_mouse_button_vk(binding.input)
+                && valid.contains(&binding.input)
+                && valid.contains(&binding.output)
+        });
+        let dropped = original_len.saturating_sub(settings.bindings.len());
+        Ok((settings, dropped))
     }
 
     #[link(name = "user32")]
@@ -1676,7 +2580,39 @@ mod windows_app {
         )
     }
 
+    fn mouse_input(vk: u32, key_up: bool) -> Input {
+        let (flags, mouse_data) = match (vk, key_up) {
+            (VK_LBUTTON, false) => (MOUSEEVENTF_LEFTDOWN, 0),
+            (VK_LBUTTON, true) => (MOUSEEVENTF_LEFTUP, 0),
+            (VK_RBUTTON, false) => (MOUSEEVENTF_RIGHTDOWN, 0),
+            (VK_RBUTTON, true) => (MOUSEEVENTF_RIGHTUP, 0),
+            (VK_MBUTTON, false) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+            (VK_MBUTTON, true) => (MOUSEEVENTF_MIDDLEUP, 0),
+            (VK_XBUTTON1, false) => (MOUSEEVENTF_XDOWN, XBUTTON1),
+            (VK_XBUTTON1, true) => (MOUSEEVENTF_XUP, XBUTTON1),
+            (VK_XBUTTON2, false) => (MOUSEEVENTF_XDOWN, XBUTTON2),
+            (VK_XBUTTON2, true) => (MOUSEEVENTF_XUP, XBUTTON2),
+            _ => (0, 0),
+        };
+        Input {
+            kind: INPUT_MOUSE,
+            data: InputData {
+                mouse: MouseInput {
+                    dx: 0,
+                    dy: 0,
+                    mouse_data,
+                    flags,
+                    time: 0,
+                    extra_info: 0,
+                },
+            },
+        }
+    }
+
     fn keyboard_input(vk: u32, key_up: bool) -> Input {
+        if is_mouse_button_vk(vk) {
+            return mouse_input(vk, key_up);
+        }
         let mut flags = if key_up { KEYEVENTF_KEYUP } else { 0 };
         if is_extended_key(vk) {
             flags |= KEYEVENTF_EXTENDEDKEY;
@@ -2287,7 +3223,7 @@ mod windows_app {
             .unwrap_or_else(|| saved_settings.clone());
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([700.0, 620.0])
+                .with_inner_size([840.0, 465.0])
                 .with_resizable(false)
                 .with_icon(Arc::new(
                     eframe::icon_data::from_png_bytes(include_bytes!("../assets/rustspace.png"))
@@ -2371,6 +3307,14 @@ mod core_logic {
         modifiers: Modifiers,
     }
 
+    const MAX_PENDING_KEYS: usize = 8;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct PendingKey {
+        vk: u32,
+        binding: TapBinding,
+    }
+
     pub fn is_modifier_key(vk: u32) -> bool {
         matches!(vk, 0x10 | 0x11 | 0x12 | 0x5b | 0x5c | 0xa0..=0xa5)
     }
@@ -2379,6 +3323,8 @@ mod core_logic {
         space_held: bool,
         space_used: bool,
         space_blocked: bool,
+        pending: [Option<PendingKey>; MAX_PENDING_KEYS],
+        pending_len: usize,
         held_outputs: [Option<HeldOutput>; 256],
         synthetic_mod_counts: [u16; 4], // [ctrl, alt, shift, win]
         physical_mod_vks: [bool; 256],
@@ -2390,6 +3336,8 @@ mod core_logic {
                 space_held: false,
                 space_used: false,
                 space_blocked: false,
+                pending: [None; MAX_PENDING_KEYS],
+                pending_len: 0,
                 held_outputs: [None; 256],
                 synthetic_mod_counts: [0; 4],
                 physical_mod_vks: [false; 256],
@@ -2397,7 +3345,44 @@ mod core_logic {
         }
 
         pub fn has_active_keys(&self) -> bool {
-            self.space_held || self.held_outputs.iter().any(Option::is_some)
+            self.space_held || self.pending_len > 0 || self.held_outputs.iter().any(Option::is_some)
+        }
+
+        fn has_pending_vk(&self, vk: u32) -> bool {
+            self.pending[..self.pending_len]
+                .iter()
+                .flatten()
+                .any(|entry| entry.vk == vk)
+        }
+
+        fn clear_pending(&mut self) {
+            self.pending = [None; MAX_PENDING_KEYS];
+            self.pending_len = 0;
+        }
+
+        fn flush_pending_as_typing(&mut self, out: &mut Vec<(u32, bool)>) {
+            out.push((VK_SPACE, false));
+            for index in 0..self.pending_len {
+                if let Some(entry) = self.pending[index].take() {
+                    out.push((entry.vk, false));
+                }
+            }
+            self.pending_len = 0;
+        }
+
+        fn commit_pending(&mut self, out: &mut Vec<(u32, bool)>) {
+            self.space_used = true;
+            let mut entries = [None; MAX_PENDING_KEYS];
+            let len = self.pending_len;
+            entries[..len].copy_from_slice(&self.pending[..len]);
+            self.clear_pending();
+            for entry in entries[..len].iter().flatten() {
+                self.held_outputs[entry.vk as usize] = Some(HeldOutput {
+                    output: entry.binding.output,
+                    modifiers: entry.binding.modifiers,
+                });
+                self.emit_chord_down(entry.binding, out);
+            }
         }
 
         fn is_physical_mod_held(&self, mod_idx: usize) -> bool {
@@ -2489,13 +3474,18 @@ mod core_logic {
                     if new_press {
                         self.space_used = false;
                         self.space_blocked = false;
+                        self.clear_pending();
                     }
                     self.space_held = true;
                 } else {
                     if !self.space_held {
                         return false;
                     }
-                    if self.space_blocked {
+                    if self.pending_len > 0 {
+                        // Space released before any buffered mapped key: typing rollover.
+                        self.flush_pending_as_typing(out);
+                        out.push((VK_SPACE, true));
+                    } else if self.space_blocked {
                         out.push((VK_SPACE, true));
                     } else if !self.space_used {
                         out.push((VK_SPACE, false));
@@ -2510,6 +3500,14 @@ mod core_logic {
 
             // Always release previously remapped keys on key-up even if `space_blocked` is true.
             if !down {
+                if self.pending_len > 0 && self.has_pending_vk(vk) {
+                    // Permissive Hold: a buffered mapped key released while Space is still held.
+                    self.commit_pending(out);
+                    if let Some(held) = self.held_outputs[index].take() {
+                        self.emit_chord_up(held, out);
+                    }
+                    return true;
+                }
                 if let Some(held) = self.held_outputs[index].take() {
                     self.emit_chord_up(held, out);
                     return true;
@@ -2526,20 +3524,35 @@ mod core_logic {
                 return true;
             }
 
+            if self.pending_len > 0 && self.has_pending_vk(vk) {
+                // Auto-repeat while still holding Space means the user intends the chord.
+                self.commit_pending(out);
+                return true;
+            }
+
             if self.space_held {
                 let binding = if enabled { lookup(vk) } else { None };
                 if let Some(binding) = binding {
-                    self.space_used = true;
-                    self.held_outputs[index] = Some(HeldOutput {
-                        output: binding.output,
-                        modifiers: binding.modifiers,
-                    });
-                    self.emit_chord_down(binding, out);
+                    if self.space_used {
+                        self.held_outputs[index] = Some(HeldOutput {
+                            output: binding.output,
+                            modifiers: binding.modifiers,
+                        });
+                        self.emit_chord_down(binding, out);
+                    } else if self.pending_len < MAX_PENDING_KEYS {
+                        self.pending[self.pending_len] = Some(PendingKey { vk, binding });
+                        self.pending_len += 1;
+                    } else {
+                        self.flush_pending_as_typing(out);
+                        self.space_used = true;
+                        self.space_blocked = true;
+                        out.push((vk, false));
+                    }
                     return true;
                 } else if !is_modifier_key(vk) && !self.space_used {
+                    self.flush_pending_as_typing(out);
                     self.space_used = true;
                     self.space_blocked = true;
-                    out.push((VK_SPACE, false));
                     out.push((vk, false));
                     return true;
                 }
@@ -2554,7 +3567,7 @@ mod core_logic {
                     self.emit_chord_up(held, out);
                 }
             }
-            if self.space_held {
+            if self.space_held && self.pending_len == 0 {
                 if self.space_blocked {
                     out.push((VK_SPACE, true));
                 } else if !self.space_used {
@@ -2562,6 +3575,7 @@ mod core_logic {
                     out.push((VK_SPACE, true));
                 }
             }
+            self.clear_pending();
             self.space_held = false;
             self.space_used = false;
             self.space_blocked = false;
@@ -2728,22 +3742,142 @@ mod tests {
         };
         state.handle_key(VK_SPACE, true, true, lookup, &mut out);
         state.handle_key(0x41, true, true, lookup, &mut out);
-        assert_eq!(out, vec![(0x11, false), (0x5b, false), (0x31, false)]);
-        out.clear();
+        // Buffered until either a mapped key releases or Space releases
+        assert!(out.is_empty());
 
-        // Press S while A is still held: should NOT re-press Ctrl/Win
+        // Press S while A is still held: both remain buffered
         state.handle_key(0x53, true, true, lookup, &mut out);
-        assert_eq!(out, vec![(0x32, false)]);
-        out.clear();
+        assert!(out.is_empty());
 
-        // Release A while S is still held: should NOT release Ctrl/Win yet
+        // Release A while S is still held: Permissive Hold commits both chords, releases A,
+        // and keeps Ctrl/Win held because S is still active.
         state.handle_key(0x41, false, true, lookup, &mut out);
-        assert_eq!(out, vec![(0x31, true)]);
+        assert_eq!(
+            out,
+            vec![
+                (0x11, false),
+                (0x5b, false),
+                (0x31, false),
+                (0x32, false),
+                (0x31, true),
+            ]
+        );
         out.clear();
 
         // Release S: now Ctrl/Win should release
         state.handle_key(0x53, false, true, lookup, &mut out);
         assert_eq!(out, vec![(0x32, true), (0x5b, true), (0x11, true)]);
+    }
+
+    #[test]
+    fn rollover_space_then_mapped_key_types_normally() {
+        let mut state = HookState::new();
+        let mut out = Vec::new();
+        let a_binding = TapBinding {
+            output: 0x31,
+            modifiers: Modifiers {
+                ctrl: true,
+                win: true,
+                ..Modifiers::default()
+            },
+        };
+        // Space down, A down (mapped), Space up BEFORE A up -> typing rollover
+        assert!(state.handle_key(VK_SPACE, true, true, |_| Some(a_binding), &mut out));
+        assert!(state.handle_key(0x41, true, true, |_| Some(a_binding), &mut out));
+        assert!(out.is_empty());
+
+        assert!(state.handle_key(VK_SPACE, false, true, |_| Some(a_binding), &mut out));
+        assert_eq!(
+            out,
+            vec![(VK_SPACE, false), (0x41, false), (VK_SPACE, true)]
+        );
+        out.clear();
+
+        // A up passes through to Windows normally
+        assert!(!state.handle_key(0x41, false, true, |_| Some(a_binding), &mut out));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn rollover_mapped_then_unmapped_flushes_as_typing() {
+        let mut state = HookState::new();
+        let mut out = Vec::new();
+        let lookup = |vk| match vk {
+            0x41 => Some(TapBinding {
+                output: 0x31,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    win: true,
+                    ..Modifiers::default()
+                },
+            }),
+            _ => None,
+        };
+        // Space down, A down (mapped), N down (unmapped) -> flush " an"
+        assert!(state.handle_key(VK_SPACE, true, true, lookup, &mut out));
+        assert!(state.handle_key(0x41, true, true, lookup, &mut out));
+        assert!(out.is_empty());
+
+        assert!(state.handle_key(0x4e, true, true, lookup, &mut out));
+        assert_eq!(out, vec![(VK_SPACE, false), (0x41, false), (0x4e, false)]);
+        out.clear();
+
+        assert!(state.handle_key(VK_SPACE, false, true, lookup, &mut out));
+        assert_eq!(out, vec![(VK_SPACE, true)]);
+        assert!(!state.handle_key(0x41, false, true, lookup, &mut out));
+        assert!(!state.handle_key(0x4e, false, true, lookup, &mut out));
+    }
+
+    #[test]
+    fn permissive_hold_fires_chord_when_mapped_key_releases_first() {
+        let mut state = HookState::new();
+        let mut out = Vec::new();
+        let left = TapBinding {
+            output: 0x25,
+            modifiers: Modifiers::default(),
+        };
+        assert!(state.handle_key(VK_SPACE, true, true, |_| Some(left), &mut out));
+        assert!(state.handle_key(0x48, true, true, |_| Some(left), &mut out));
+        assert!(out.is_empty());
+
+        // H releases while Space is still held -> fires Left down/up
+        assert!(state.handle_key(0x48, false, true, |_| Some(left), &mut out));
+        assert_eq!(out, vec![(0x25, false), (0x25, true)]);
+        out.clear();
+
+        // Subsequent mapped key while Space is still held fires immediately
+        assert!(state.handle_key(0x48, true, true, |_| Some(left), &mut out));
+        assert_eq!(out, vec![(0x25, false)]);
+        out.clear();
+
+        assert!(state.handle_key(0x48, false, true, |_| Some(left), &mut out));
+        assert_eq!(out, vec![(0x25, true)]);
+        out.clear();
+
+        // Releasing Space after a chord emits nothing
+        assert!(state.handle_key(VK_SPACE, false, true, |_| Some(left), &mut out));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn auto_repeat_while_space_held_commits_chord() {
+        let mut state = HookState::new();
+        let mut out = Vec::new();
+        let left = TapBinding {
+            output: 0x25,
+            modifiers: Modifiers::default(),
+        };
+        assert!(state.handle_key(VK_SPACE, true, true, |_| Some(left), &mut out));
+        assert!(state.handle_key(0x48, true, true, |_| Some(left), &mut out));
+        assert!(out.is_empty());
+
+        // Repeated H key-down commits the pending chord immediately
+        assert!(state.handle_key(0x48, true, true, |_| Some(left), &mut out));
+        assert_eq!(out, vec![(0x25, false)]);
+        out.clear();
+
+        assert!(state.handle_key(0x48, false, true, |_| Some(left), &mut out));
+        assert_eq!(out, vec![(0x25, true)]);
     }
 
     #[test]
@@ -2754,8 +3888,9 @@ mod tests {
             output: 0x25,
             modifiers: Modifiers::default(),
         };
-        // Hold Space + H, release Space while holding H
+        // Hold Space + H (repeat commits chord), release Space while holding H
         state.handle_key(VK_SPACE, true, true, |_| Some(left), &mut out);
+        state.handle_key(0x48, true, true, |_| Some(left), &mut out);
         state.handle_key(0x48, true, true, |_| Some(left), &mut out);
         state.handle_key(VK_SPACE, false, true, |_| Some(left), &mut out);
         out.clear();
@@ -2782,6 +3917,7 @@ mod tests {
             },
         };
         state.handle_key(VK_SPACE, true, true, |_| Some(binding), &mut out);
+        state.handle_key(0x48, true, true, |_| Some(binding), &mut out);
         state.handle_key(0x48, true, true, |_| Some(binding), &mut out);
         out.clear();
 
