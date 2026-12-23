@@ -381,7 +381,7 @@ mod windows_app {
             VK_RIGHT => "→".into(),
             VK_UP => "↑".into(),
             VK_DOWN => "↓".into(),
-            VK_BACK => "⌫".into(),
+            VK_BACK => "Bksp".into(),
             VK_DELETE => "Del".into(),
             VK_INSERT => "Ins".into(),
             VK_HOME => "Hm".into(),
@@ -963,7 +963,7 @@ mod windows_app {
             ("0", Some(0x30), 1.0),
             ("-", Some(0xbd), 1.0),
             ("=", Some(0xbb), 1.0),
-            ("⌫", Some(VK_BACK), 1.8),
+            ("Bksp", Some(VK_BACK), 1.8),
             ("Ins", Some(VK_INSERT), 1.2),
         ],
         &[
@@ -1379,265 +1379,152 @@ mod windows_app {
             );
         }
 
-        fn draw_keyboard_and_mouse(&mut self, ui: &mut egui::Ui, palette: &UiPalette) {
+        fn draw_keyboard(&mut self, ui: &mut egui::Ui, palette: &UiPalette) {
             let by_input: HashMap<u32, Binding> = self
                 .settings
                 .bindings
                 .iter()
                 .map(|b| (b.input, *b))
                 .collect();
-            let used_mouse: HashSet<u32> = self
-                .settings
-                .bindings
-                .iter()
-                .map(|b| b.output)
-                .filter(|vk| is_mouse_button_vk(*vk))
-                .collect();
-            let selected_output = self
-                .selected_key
-                .and_then(|k| by_input.get(&k).map(|b| b.output));
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
-                let mouse_panel_width = 112.0;
-                let kb_width = (ui.available_width() - mouse_panel_width - 16.0).max(520.0);
+            let kb_width = ui.available_width().max(520.0);
+            let key_gap = 5.0;
+            let key_h = 44.0;
+            ui.allocate_ui_with_layout(
+                egui::vec2(kb_width, key_h * 6.0 + key_gap * 5.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = key_gap;
+                    for row in QWERTY_ROWS {
+                        let total_grow: f32 = row.iter().map(|(_, _, g)| *g).sum();
+                        let usable_w = kb_width - key_gap * (row.len().saturating_sub(1) as f32);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = key_gap;
+                            for &(label, bind_vk, grow) in *row {
+                                let w = usable_w * (grow / total_grow);
+                                let is_space = bind_vk == Some(VK_SPACE);
+                                let mapped = bind_vk.and_then(|vk| by_input.get(&vk));
+                                let is_selected = bind_vk.is_some() && bind_vk == self.selected_key;
 
-                ui.allocate_ui_with_layout(
-                    egui::vec2(kb_width, 306.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        let key_gap = 5.0;
-                        let key_h = 46.0;
-                        ui.spacing_mut().item_spacing.y = key_gap;
-                        for row in QWERTY_ROWS {
-                            let total_grow: f32 = row.iter().map(|(_, _, g)| *g).sum();
-                            let usable_w =
-                                kb_width - key_gap * (row.len().saturating_sub(1) as f32);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = key_gap;
-                                for &(label, bind_vk, grow) in *row {
-                                    let w = usable_w * (grow / total_grow);
-                                    let is_space = bind_vk == Some(VK_SPACE);
-                                    let mapped = bind_vk.and_then(|vk| by_input.get(&vk));
-                                    let is_selected =
-                                        bind_vk.is_some() && bind_vk == self.selected_key;
+                                let (bg, border, fg) = if bind_vk.is_none() {
+                                    (palette.subtle, palette.border, palette.muted)
+                                } else if is_space {
+                                    (palette.kb_space, palette.kb_space, palette.kb_space_fg)
+                                } else if mapped.is_some() {
+                                    (
+                                        palette.kb_mapped,
+                                        if is_selected {
+                                            palette.ring
+                                        } else {
+                                            palette.kb_mapped_border
+                                        },
+                                        palette.kb_mapped_text,
+                                    )
+                                } else {
+                                    (
+                                        palette.surface,
+                                        if is_selected {
+                                            palette.ring
+                                        } else {
+                                            palette.border
+                                        },
+                                        palette.text,
+                                    )
+                                };
 
-                                    let (bg, border, fg) = if bind_vk.is_none() {
-                                        (palette.subtle, palette.border, palette.muted)
-                                    } else if is_space {
-                                        (palette.kb_space, palette.kb_space, palette.kb_space_fg)
-                                    } else if mapped.is_some() {
-                                        (
-                                            palette.kb_mapped,
-                                            if is_selected {
-                                                palette.ring
-                                            } else {
-                                                palette.kb_mapped_border
-                                            },
-                                            palette.kb_mapped_text,
-                                        )
-                                    } else {
-                                        (
-                                            palette.surface,
-                                            if is_selected {
-                                                palette.ring
-                                            } else {
-                                                palette.border
-                                            },
-                                            palette.text,
-                                        )
-                                    };
-
-                                    let sense = if bind_vk.is_some() && !is_space {
-                                        egui::Sense::click()
-                                    } else {
-                                        egui::Sense::hover()
-                                    };
-                                    let (rect, response) =
-                                        ui.allocate_exact_size(egui::vec2(w, key_h), sense);
-                                    if is_selected {
-                                        ui.painter().rect_stroke(
-                                            rect.expand(1.5),
-                                            egui::CornerRadius::same(8),
-                                            egui::Stroke::new(2.0, palette.ring_soft),
-                                            egui::StrokeKind::Outside,
-                                        );
-                                    }
-                                    ui.painter().rect(
-                                        rect,
-                                        egui::CornerRadius::same(7),
-                                        bg,
-                                        egui::Stroke::new(
-                                            if is_selected { 1.5 } else { 1.0 },
-                                            border,
-                                        ),
-                                        egui::StrokeKind::Inside,
+                                let sense = if bind_vk.is_some() && !is_space {
+                                    egui::Sense::click()
+                                } else {
+                                    egui::Sense::hover()
+                                };
+                                let (rect, response) =
+                                    ui.allocate_exact_size(egui::vec2(w, key_h), sense);
+                                let is_hovered =
+                                    bind_vk.is_some() && !is_space && response.hovered();
+                                if is_selected {
+                                    ui.painter().rect_stroke(
+                                        rect.expand(1.5),
+                                        egui::CornerRadius::same(8),
+                                        egui::Stroke::new(2.0, palette.ring_soft),
+                                        egui::StrokeKind::Outside,
                                     );
-                                    if let Some(binding) = mapped {
-                                        ui.painter().text(
-                                            egui::pos2(rect.center().x, rect.center().y - 7.5),
-                                            egui::Align2::CENTER_CENTER,
-                                            label,
-                                            egui::FontId::monospace(11.5),
-                                            fg,
-                                        );
-                                        let legend = short_binding_legend(&self.choices, binding);
-                                        ui.painter().text(
-                                            egui::pos2(rect.center().x, rect.center().y + 9.0),
-                                            egui::Align2::CENTER_CENTER,
-                                            legend,
-                                            egui::FontId::monospace(9.5),
-                                            fg,
-                                        );
+                                }
+                                let draw_bg = if is_hovered {
+                                    if mapped.is_some() {
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            palette.ring.r(),
+                                            palette.ring.g(),
+                                            palette.ring.b(),
+                                            52,
+                                        )
                                     } else {
-                                        ui.painter().text(
-                                            rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            label,
-                                            if is_space {
-                                                egui::FontId::proportional(11.5)
-                                            } else {
-                                                egui::FontId::monospace(11.0)
-                                            },
-                                            fg,
-                                        );
+                                        palette.ring_soft
                                     }
+                                } else {
+                                    bg
+                                };
+                                ui.painter().rect(
+                                    rect,
+                                    egui::CornerRadius::same(7),
+                                    draw_bg,
+                                    egui::Stroke::new(if is_selected { 1.5 } else { 1.0 }, border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                if let Some(binding) = mapped {
+                                    ui.painter().text(
+                                        egui::pos2(rect.center().x, rect.center().y - 7.5),
+                                        egui::Align2::CENTER_CENTER,
+                                        label,
+                                        egui::FontId::monospace(11.5),
+                                        fg,
+                                    );
+                                    let legend = short_binding_legend(&self.choices, binding);
+                                    ui.painter().text(
+                                        egui::pos2(rect.center().x, rect.center().y + 8.5),
+                                        egui::Align2::CENTER_CENTER,
+                                        legend,
+                                        egui::FontId::monospace(9.5),
+                                        fg,
+                                    );
+                                } else {
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        label,
+                                        if is_space {
+                                            egui::FontId::proportional(11.5)
+                                        } else {
+                                            egui::FontId::monospace(11.0)
+                                        },
+                                        fg,
+                                    );
+                                }
 
-                                    if let Some(vk) = bind_vk {
-                                        if !is_space {
-                                            let tip = if let Some(b) = mapped {
-                                                format_binding_summary(&self.choices, b)
-                                            } else {
-                                                format!(
-                                                    "Space + {} — click to select",
-                                                    key_label(&self.choices, vk)
-                                                )
-                                            };
-                                            let response = response
-                                                .on_hover_text(tip)
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                            if response.clicked() {
-                                                self.selected_key = Some(vk);
-                                                self.capturing = false;
-                                                self.picker_open = false;
-                                            }
+                                if let Some(vk) = bind_vk {
+                                    if !is_space {
+                                        let tip = if let Some(b) = mapped {
+                                            format_binding_summary(&self.choices, b)
+                                        } else {
+                                            format!(
+                                                "Space + {} — click to select",
+                                                key_label(&self.choices, vk)
+                                            )
+                                        };
+                                        let response = response
+                                            .on_hover_text(tip)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if response.clicked() {
+                                            self.selected_key = Some(vk);
+                                            self.capturing = false;
+                                            self.picker_open = false;
                                         }
                                     }
                                 }
-                            });
-                        }
-                    },
-                );
-
-                // Minimal Mouse UI
-                ui.allocate_ui_with_layout(
-                    egui::vec2(mouse_panel_width, 306.0),
-                    egui::Layout::top_down(egui::Align::Center),
-                    |ui| {
-                        ui.add_space(60.0);
-                        let (body_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(102.0, 180.0), egui::Sense::hover());
-                        ui.painter().rect(
-                            body_rect,
-                            egui::CornerRadius::same(42),
-                            palette.surface,
-                            egui::Stroke::new(1.5, palette.border),
-                            egui::StrokeKind::Inside,
-                        );
-
-                        let top_y = body_rect.top() + 10.0;
-                        let lmb_rect = egui::Rect::from_min_size(
-                            egui::pos2(body_rect.left() + 8.0, top_y),
-                            egui::vec2(33.0, 62.0),
-                        );
-                        let mmb_rect = egui::Rect::from_min_size(
-                            egui::pos2(body_rect.center().x - 9.0, top_y + 14.0),
-                            egui::vec2(18.0, 34.0),
-                        );
-                        let rmb_rect = egui::Rect::from_min_size(
-                            egui::pos2(body_rect.right() - 41.0, top_y),
-                            egui::vec2(33.0, 62.0),
-                        );
-                        let m5_rect = egui::Rect::from_min_size(
-                            egui::pos2(body_rect.left() + 14.0, body_rect.top() + 94.0),
-                            egui::vec2(74.0, 26.0),
-                        );
-                        let m4_rect = egui::Rect::from_min_size(
-                            egui::pos2(body_rect.left() + 14.0, body_rect.top() + 128.0),
-                            egui::vec2(74.0, 26.0),
-                        );
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(body_rect.left() + 10.0, body_rect.top() + 82.0),
-                                egui::pos2(body_rect.right() - 10.0, body_rect.top() + 82.0),
-                            ],
-                            egui::Stroke::new(1.0, palette.border),
-                        );
-
-                        for (vk, label, rect, radius, tip) in [
-                            (VK_LBUTTON, "LMB", lmb_rect, 18, "Left Click"),
-                            (VK_MBUTTON, "M", mmb_rect, 9, "Middle Click"),
-                            (VK_RBUTTON, "RMB", rmb_rect, 18, "Right Click"),
-                            (VK_XBUTTON2, "M5 Fwd", m5_rect, 6, "Mouse Forward"),
-                            (VK_XBUTTON1, "M4 Back", m4_rect, 6, "Mouse Back"),
-                        ] {
-                            let is_current = selected_output == Some(vk);
-                            let is_used = used_mouse.contains(&vk);
-                            let (bg, border, fg) = if is_current {
-                                (palette.kb_mapped, palette.ring, palette.kb_mapped_text)
-                            } else if is_used {
-                                (
-                                    palette.kb_mapped,
-                                    palette.kb_mapped_border,
-                                    palette.kb_mapped_text,
-                                )
-                            } else {
-                                (palette.subtle, palette.border, palette.muted)
-                            };
-                            let resp = ui
-                                .interact(
-                                    rect,
-                                    ui.scope_id().with(("mouse_ui", vk)),
-                                    egui::Sense::click(),
-                                )
-                                .on_hover_text(tip)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if is_current {
-                                ui.painter().rect_stroke(
-                                    rect.expand(1.5),
-                                    egui::CornerRadius::same(radius),
-                                    egui::Stroke::new(2.0, palette.ring_soft),
-                                    egui::StrokeKind::Outside,
-                                );
                             }
-                            ui.painter().rect(
-                                rect,
-                                egui::CornerRadius::same(radius),
-                                bg,
-                                egui::Stroke::new(if is_current { 1.5 } else { 1.0 }, border),
-                                egui::StrokeKind::Inside,
-                            );
-                            ui.painter().text(
-                                rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                label,
-                                egui::FontId::monospace(if vk == VK_MBUTTON { 9.5 } else { 10.0 }),
-                                fg,
-                            );
-                            if resp.clicked() {
-                                if self.selected_key.is_some() {
-                                    self.set_output_for_selected(vk);
-                                } else {
-                                    self.notice =
-                                        "Select a keyboard key first, then click a mouse button."
-                                            .into();
-                                    self.is_error = false;
-                                }
-                            }
-                        }
-                    },
-                );
-            });
+                        });
+                    }
+                },
+            );
         }
 
         fn draw_editor_bar(&mut self, ui: &mut egui::Ui, palette: &UiPalette) {
@@ -1647,6 +1534,7 @@ mod windows_app {
                 .corner_radius(egui::CornerRadius::same(8))
                 .inner_margin(egui::Margin::symmetric(14, 10))
                 .show(ui, |ui| {
+                    let row_w = ui.available_width();
                     ui.set_min_height(28.0);
                     let Some(selected_vk) = self.selected_key else {
                         let (msg, color) = if !self.notice.is_empty() {
@@ -1666,154 +1554,170 @@ mod windows_app {
                                 palette.muted,
                             )
                         };
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(msg).size(12.0).color(color));
-                        });
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(row_w, 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(egui::RichText::new(msg).size(12.0).color(color));
+                            },
+                        );
                         return;
                     };
 
                     let existing_idx = self.binding_index(selected_vk);
                     let trigger_text = format!("Space + {}", key_label(&self.choices, selected_vk));
 
-                    ui.horizontal(|ui| {
-                        let trig_frame = egui::Frame::new()
-                            .fill(palette.kb_mapped)
-                            .stroke(egui::Stroke::new(1.0, palette.kb_mapped_border))
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(8, 4));
-                        trig_frame.show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(trigger_text)
-                                    .monospace()
-                                    .strong()
-                                    .size(12.0)
-                                    .color(palette.kb_mapped_text),
-                            );
-                        });
-                        ui.label(egui::RichText::new("→").size(12.0).color(palette.muted));
-
-                        let mut mods = existing_idx
-                            .map(|i| self.settings.bindings[i].modifiers)
-                            .unwrap_or_default();
-                        let mut mods_changed = false;
-                        for (val, label) in [
-                            (&mut mods.ctrl, "Ctrl"),
-                            (&mut mods.alt, "Alt"),
-                            (&mut mods.shift, "Shift"),
-                            (&mut mods.win, "Win"),
-                        ] {
-                            let on = *val;
-                            let btn = egui::Button::new(
-                                egui::RichText::new(label).size(12.0).color(if on {
-                                    palette.accent_fg
-                                } else {
-                                    palette.muted
-                                }),
-                            )
-                            .fill(if on {
-                                palette.accent
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            })
-                            .stroke(egui::Stroke::new(
-                                1.0,
-                                if on { palette.accent } else { palette.border },
-                            ))
-                            .corner_radius(egui::CornerRadius::same(5));
-                            if ui.add_enabled(existing_idx.is_some(), btn).clicked() {
-                                *val = !*val;
-                                mods_changed = true;
-                            }
-                        }
-                        if mods_changed {
-                            if let Some(i) = existing_idx {
-                                self.settings.bindings[i].modifiers = mods;
-                            }
-                        }
-
-                        ui.add_space(4.0);
-                        let out_text = if self.capturing {
-                            "Press key…".to_string()
-                        } else if let Some(i) = existing_idx {
-                            key_label(&self.choices, self.settings.bindings[i].output)
-                        } else {
-                            "Set key…".to_string()
-                        };
-                        let out_btn = egui::Button::new(
-                            egui::RichText::new(out_text).monospace().size(12.0).color(
-                                if self.capturing {
-                                    palette.ring
-                                } else if existing_idx.is_some() {
-                                    palette.text
-                                } else {
-                                    palette.muted
-                                },
-                            ),
-                        )
-                        .fill(if self.capturing {
-                            palette.ring_soft
-                        } else {
-                            palette.subtle
-                        })
-                        .stroke(egui::Stroke::new(
-                            if self.capturing { 1.5 } else { 1.0 },
-                            if self.capturing {
-                                palette.ring
-                            } else {
-                                palette.border
-                            },
-                        ))
-                        .corner_radius(egui::CornerRadius::same(6));
-                        if ui
-                            .add_sized([96.0, 26.0], out_btn)
-                            .on_hover_text("Click, then press a physical key")
-                            .clicked()
-                        {
-                            self.capturing = !self.capturing;
-                        }
-
-                        let picker_btn = egui::Button::new(
-                            egui::RichText::new("⋯").size(12.0).color(palette.muted),
-                        )
-                        .fill(palette.subtle)
-                        .stroke(egui::Stroke::new(1.0, palette.border))
-                        .corner_radius(egui::CornerRadius::same(6));
-                        if ui
-                            .add_sized([28.0, 26.0], picker_btn)
-                            .on_hover_text("Choose from key grid")
-                            .clicked()
-                        {
-                            self.capturing = false;
-                            self.picker_open = true;
-                            self.picker_search.clear();
-                        }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let done_btn = egui::Button::new(
-                                egui::RichText::new("Done").size(12.0).color(palette.muted),
-                            )
-                            .fill(egui::Color32::TRANSPARENT)
-                            .stroke(egui::Stroke::new(1.0, palette.border))
-                            .corner_radius(egui::CornerRadius::same(6));
-                            if ui.add_sized([50.0, 26.0], done_btn).clicked() {
-                                self.selected_key = None;
-                                self.capturing = false;
-                                self.picker_open = false;
-                            }
-                            if existing_idx.is_some() {
-                                let rm_btn = egui::Button::new(
-                                    egui::RichText::new("Remove")
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(row_w, 28.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let trig_frame = egui::Frame::new()
+                                .fill(palette.kb_mapped)
+                                .stroke(egui::Stroke::new(1.0, palette.kb_mapped_border))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(8, 4));
+                            trig_frame.show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(trigger_text)
+                                        .monospace()
+                                        .strong()
                                         .size(12.0)
-                                        .color(palette.error),
+                                        .color(palette.kb_mapped_text),
+                                );
+                            });
+                            ui.label(
+                                egui::RichText::new("->")
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(palette.muted),
+                            );
+
+                            let mut mods = existing_idx
+                                .map(|i| self.settings.bindings[i].modifiers)
+                                .unwrap_or_default();
+                            let mut mods_changed = false;
+                            for (val, label) in [
+                                (&mut mods.ctrl, "Ctrl"),
+                                (&mut mods.alt, "Alt"),
+                                (&mut mods.shift, "Shift"),
+                                (&mut mods.win, "Win"),
+                            ] {
+                                let on = *val;
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(label).size(12.0).color(if on {
+                                        palette.accent_fg
+                                    } else {
+                                        palette.muted
+                                    }),
                                 )
-                                .fill(egui::Color32::TRANSPARENT)
-                                .stroke(egui::Stroke::NONE);
-                                if ui.add(rm_btn).clicked() {
-                                    self.remove_selected();
+                                .fill(if on {
+                                    palette.accent
+                                } else {
+                                    egui::Color32::TRANSPARENT
+                                })
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if on { palette.accent } else { palette.border },
+                                ))
+                                .corner_radius(egui::CornerRadius::same(5));
+                                if ui.add_enabled(existing_idx.is_some(), btn).clicked() {
+                                    *val = !*val;
+                                    mods_changed = true;
                                 }
                             }
-                        });
-                    });
+                            if mods_changed {
+                                if let Some(i) = existing_idx {
+                                    self.settings.bindings[i].modifiers = mods;
+                                }
+                            }
+
+                            ui.add_space(4.0);
+                            let out_text = if self.capturing {
+                                "Press key…".to_string()
+                            } else if let Some(i) = existing_idx {
+                                key_label(&self.choices, self.settings.bindings[i].output)
+                            } else {
+                                "Set key…".to_string()
+                            };
+                            let out_btn = egui::Button::new(
+                                egui::RichText::new(out_text).monospace().size(12.0).color(
+                                    if self.capturing {
+                                        palette.ring
+                                    } else if existing_idx.is_some() {
+                                        palette.text
+                                    } else {
+                                        palette.muted
+                                    },
+                                ),
+                            )
+                            .fill(if self.capturing {
+                                palette.ring_soft
+                            } else {
+                                palette.subtle
+                            })
+                            .stroke(egui::Stroke::new(
+                                if self.capturing { 1.5 } else { 1.0 },
+                                if self.capturing {
+                                    palette.ring
+                                } else {
+                                    palette.border
+                                },
+                            ))
+                            .corner_radius(egui::CornerRadius::same(6));
+                            if ui
+                                .add_sized([96.0, 26.0], out_btn)
+                                .on_hover_text("Click, then press a physical key")
+                                .clicked()
+                            {
+                                self.capturing = !self.capturing;
+                            }
+
+                            let picker_btn = egui::Button::new(
+                                egui::RichText::new("...").size(12.0).color(palette.muted),
+                            )
+                            .fill(palette.subtle)
+                            .stroke(egui::Stroke::new(1.0, palette.border))
+                            .corner_radius(egui::CornerRadius::same(6));
+                            if ui
+                                .add_sized([28.0, 26.0], picker_btn)
+                                .on_hover_text("Choose from key grid")
+                                .clicked()
+                            {
+                                self.capturing = false;
+                                self.picker_open = true;
+                                self.picker_search.clear();
+                            }
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let done_btn = egui::Button::new(
+                                        egui::RichText::new("Done").size(12.0).color(palette.muted),
+                                    )
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::new(1.0, palette.border))
+                                    .corner_radius(egui::CornerRadius::same(6));
+                                    if ui.add_sized([50.0, 26.0], done_btn).clicked() {
+                                        self.selected_key = None;
+                                        self.capturing = false;
+                                        self.picker_open = false;
+                                    }
+                                    if existing_idx.is_some() {
+                                        let rm_btn = egui::Button::new(
+                                            egui::RichText::new("Remove")
+                                                .size(12.0)
+                                                .color(palette.error),
+                                        )
+                                        .fill(egui::Color32::TRANSPARENT)
+                                        .stroke(egui::Stroke::NONE);
+                                        if ui.add(rm_btn).clicked() {
+                                            self.remove_selected();
+                                        }
+                                    }
+                                },
+                            );
+                        },
+                    );
                 });
         }
 
@@ -1844,40 +1748,17 @@ mod windows_app {
                                 .color(text_color),
                         );
                         ui.label(egui::RichText::new("·").color(palette.muted));
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Export")
-                                        .size(12.0)
-                                        .color(palette.muted),
-                                )
-                                .fill(egui::Color32::TRANSPARENT)
-                                .stroke(egui::Stroke::NONE),
-                            )
+                        if footer_link_button(ui, "Export", palette.muted, palette.text, true)
                             .clicked()
                         {
                             self.export_config();
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Load").size(12.0).color(palette.muted),
-                                )
-                                .fill(egui::Color32::TRANSPARENT)
-                                .stroke(egui::Stroke::NONE),
-                            )
+                        if footer_link_button(ui, "Load", palette.muted, palette.text, true)
                             .clicked()
                         {
                             self.load_config();
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Reset").size(12.0).color(palette.muted),
-                                )
-                                .fill(egui::Color32::TRANSPARENT)
-                                .stroke(egui::Stroke::NONE),
-                            )
+                        if footer_link_button(ui, "Reset", palette.muted, palette.text, true)
                             .clicked()
                         {
                             self.settings = default_settings();
@@ -1887,29 +1768,18 @@ mod windows_app {
                             self.notice.clear();
                             self.is_error = false;
                         }
-                        if ui
-                            .add_enabled(
-                                self.update_receiver.is_none(),
-                                egui::Button::new(
-                                    egui::RichText::new("Update")
-                                        .size(12.0)
-                                        .color(palette.muted),
-                                )
-                                .fill(egui::Color32::TRANSPARENT)
-                                .stroke(egui::Stroke::NONE),
-                            )
-                            .clicked()
+                        if footer_link_button(
+                            ui,
+                            "Update",
+                            palette.muted,
+                            palette.text,
+                            self.update_receiver.is_none(),
+                        )
+                        .clicked()
                         {
                             self.check_for_updates();
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Quit").size(12.0).color(palette.error),
-                                )
-                                .fill(egui::Color32::TRANSPARENT)
-                                .stroke(egui::Stroke::NONE),
-                            )
+                        if footer_link_button(ui, "Quit", palette.error, palette.error, true)
                             .clicked()
                         {
                             exit_application();
@@ -2125,16 +1995,16 @@ mod windows_app {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     self.draw_header(ui, &palette);
                     egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(20, 14))
+                        .inner_margin(egui::Margin::symmetric(20, 12))
                         .show(ui, |ui| {
-                            self.draw_keyboard_and_mouse(ui, &palette);
+                            self.draw_keyboard(ui, &palette);
                         });
                     egui::Frame::new()
                         .inner_margin(egui::Margin {
                             left: 20,
                             right: 20,
                             top: 0,
-                            bottom: 14,
+                            bottom: 12,
                         })
                         .show(ui, |ui| {
                             self.draw_editor_bar(ui, &palette);
@@ -2170,6 +2040,60 @@ mod windows_app {
             egui::Color32::WHITE,
         );
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    fn footer_link_button(
+        ui: &mut egui::Ui,
+        label: &str,
+        base_color: egui::Color32,
+        hover_color: egui::Color32,
+        enabled: bool,
+    ) -> egui::Response {
+        let normal_galley = ui.painter().layout_no_wrap(
+            label.to_string(),
+            egui::FontId::proportional(12.0),
+            base_color,
+        );
+        let bold_galley = ui.painter().layout_no_wrap(
+            label.to_string(),
+            egui::FontId::proportional(12.0),
+            hover_color,
+        );
+        let text_width = normal_galley.size().x.max(bold_galley.size().x);
+        let size = egui::vec2(text_width + 10.0, 22.0);
+        let sense = if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(size, sense);
+        let hovered = enabled && response.hovered();
+        let color = if !enabled {
+            base_color.gamma_multiply(0.5)
+        } else if hovered {
+            hover_color
+        } else {
+            base_color
+        };
+        let font = egui::FontId::proportional(12.0);
+        let pos = rect.center();
+        ui.painter()
+            .text(pos, egui::Align2::CENTER_CENTER, label, font.clone(), color);
+        if hovered {
+            // Faux bold pass offset by 0.6px for crisp bolding without extra font files
+            ui.painter().text(
+                egui::pos2(pos.x + 0.6, pos.y),
+                egui::Align2::CENTER_CENTER,
+                label,
+                font,
+                color,
+            );
+        }
+        if enabled {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            response
+        }
     }
 
     fn draw_status_dot(ui: &mut egui::Ui, color: egui::Color32) {
@@ -3223,7 +3147,7 @@ mod windows_app {
             .unwrap_or_else(|| saved_settings.clone());
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([840.0, 465.0])
+                .with_inner_size([760.0, 456.0])
                 .with_resizable(false)
                 .with_icon(Arc::new(
                     eframe::icon_data::from_png_bytes(include_bytes!("../assets/rustspace.png"))
