@@ -2706,6 +2706,7 @@ mod windows_app {
         fn SendInput(count: Uint, inputs: *const Input, size: i32) -> Uint;
         fn MapVirtualKeyW(code: Uint, map_type: Uint) -> Uint;
         fn GetForegroundWindow() -> HWND;
+        fn GetAsyncKeyState(v_key: i32) -> i16;
         fn RegisterWindowMessageW(string: *const u16) -> Uint;
         fn SetTimer(hwnd: HWND, id_event: usize, elapse: Uint, timer_func: *const c_void) -> usize;
         fn KillTimer(hwnd: HWND, id_event: usize) -> Bool;
@@ -2889,7 +2890,19 @@ mod windows_app {
         false
     }
 
+    fn sync_hook_physical_mods() {
+        HOOK_STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            if state.has_physical_mods() {
+                state.sync_physical_mods(|vk| unsafe {
+                    (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
+                });
+            }
+        });
+    }
+
     fn reconcile_stuck_keys() {
+        sync_hook_physical_mods();
         let has_active = HOOK_STATE.with(|state| state.borrow().has_active_keys());
         if has_active && is_foreground_uipi_blocked() {
             release_all_held_keys();
@@ -3034,6 +3047,9 @@ mod windows_app {
             return unsafe { CallNextHookEx(null_mut(), code, w_param, l_param) };
         }
 
+        // Clear any stale modifier state (e.g., Win key-up swallowed by Task View / UAC)
+        // before processing chords so Win+Ctrl+1 never loses its Win modifier.
+        sync_hook_physical_mods();
         let enabled = ENABLED.load(Ordering::Relaxed) && !is_foreground_app_disabled();
         let mut events = Vec::with_capacity(8);
         let swallow = HOOK_STATE.with(|state| {
@@ -3053,8 +3069,25 @@ mod windows_app {
         });
 
         if !events.is_empty() {
+            // If a single callback emits both down and up events (e.g. a quick Permissive Hold tap),
+            // split into two SendInput batches so Windows Shell/browsers reliably see the chord.
+            let has_down = events.iter().any(|(_, up)| !up);
+            let split_idx = if has_down {
+                events.iter().position(|(_, up)| *up)
+            } else {
+                None
+            };
             unsafe {
-                send_events(&events);
+                if let Some(idx) = split_idx {
+                    if idx > 0 {
+                        send_events(&events[..idx]);
+                        send_events(&events[idx..]);
+                    } else {
+                        send_events(&events);
+                    }
+                } else {
+                    send_events(&events);
+                }
             }
         }
 
@@ -3698,12 +3731,34 @@ mod core_logic {
             }
         }
 
+        pub fn has_physical_mods(&self) -> bool {
+            const MOD_VKS: [u32; 11] = [
+                0x10, 0x11, 0x12, 0x5b, 0x5c, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5,
+            ];
+            MOD_VKS.iter().any(|&vk| self.physical_mod_vks[vk as usize])
+        }
+
+        pub fn sync_physical_mods<F>(&mut self, is_down: F)
+        where
+            F: Fn(u32) -> bool,
+        {
+            const MOD_VKS: [u32; 11] = [
+                0x10, 0x11, 0x12, 0x5b, 0x5c, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5,
+            ];
+            for vk in MOD_VKS {
+                if self.physical_mod_vks[vk as usize] && !is_down(vk) {
+                    self.physical_mod_vks[vk as usize] = false;
+                }
+            }
+        }
+
         fn emit_chord_down(&mut self, binding: TapBinding, out: &mut Vec<(u32, bool)>) {
+            // Press Win before Ctrl so Windows Shell taskbar shortcuts (Win+Ctrl+1..9) match reliably.
             let mods = [
+                (binding.modifiers.win, 3usize, VK_LWIN),
                 (binding.modifiers.ctrl, 0usize, VK_CONTROL),
                 (binding.modifiers.alt, 1usize, VK_MENU),
                 (binding.modifiers.shift, 2usize, VK_SHIFT),
-                (binding.modifiers.win, 3usize, VK_LWIN),
             ];
             for (want, idx, vk) in mods {
                 if want {
@@ -3720,10 +3775,10 @@ mod core_logic {
         fn emit_chord_up(&mut self, held: HeldOutput, out: &mut Vec<(u32, bool)>) {
             out.push((held.output, true));
             let mods = [
-                (held.modifiers.win, 3usize, VK_LWIN),
                 (held.modifiers.shift, 2usize, VK_SHIFT),
                 (held.modifiers.alt, 1usize, VK_MENU),
                 (held.modifiers.ctrl, 0usize, VK_CONTROL),
+                (held.modifiers.win, 3usize, VK_LWIN),
             ];
             for (want, idx, vk) in mods {
                 if want {
@@ -4076,8 +4131,8 @@ mod tests {
         assert_eq!(
             out,
             vec![
-                (0x11, false),
                 (0x5b, false),
+                (0x11, false),
                 (0x31, false),
                 (0x32, false),
                 (0x31, true),
@@ -4087,7 +4142,45 @@ mod tests {
 
         // Release S: now Ctrl/Win should release
         state.handle_key(0x53, false, true, lookup, &mut out);
-        assert_eq!(out, vec![(0x32, true), (0x5b, true), (0x11, true)]);
+        assert_eq!(out, vec![(0x32, true), (0x11, true), (0x5b, true)]);
+    }
+
+    #[test]
+    fn stale_physical_win_is_cleared_before_win_ctrl_chord() {
+        let mut state = HookState::new();
+        let mut out = Vec::new();
+        let win_ctrl_1 = TapBinding {
+            output: 0x31,
+            modifiers: Modifiers {
+                ctrl: true,
+                win: true,
+                ..Modifiers::default()
+            },
+        };
+        // Simulate Win key-down seen, but Win key-up swallowed by Task View / app switch.
+        state.handle_key(0x5b, true, true, |_| None, &mut out);
+        assert!(state.has_physical_mods());
+        out.clear();
+
+        // OS reports Win is NOT actually held anymore.
+        state.sync_physical_mods(|_| false);
+        assert!(!state.has_physical_mods());
+
+        // Space + A tap must include BOTH Win (0x5b) and Ctrl (0x11), not just Ctrl+1!
+        state.handle_key(VK_SPACE, true, true, |_| Some(win_ctrl_1), &mut out);
+        state.handle_key(0x41, true, true, |_| Some(win_ctrl_1), &mut out);
+        state.handle_key(0x41, false, true, |_| Some(win_ctrl_1), &mut out);
+        assert_eq!(
+            out,
+            vec![
+                (0x5b, false),
+                (0x11, false),
+                (0x31, false),
+                (0x31, true),
+                (0x11, true),
+                (0x5b, true),
+            ]
+        );
     }
 
     #[test]
