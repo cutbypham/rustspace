@@ -171,6 +171,8 @@ mod windows_app {
         theme: AppTheme,
         #[serde(default = "default_bindings")]
         bindings: Vec<Binding>,
+        #[serde(default)]
+        disabled_apps: Vec<String>,
     }
 
     #[derive(Clone)]
@@ -296,6 +298,7 @@ mod windows_app {
             start_with_windows: true,
             theme: AppTheme::Light,
             bindings: default_bindings(),
+            disabled_apps: Vec::new(),
         }
     }
 
@@ -860,7 +863,15 @@ mod windows_app {
         MAP.get_or_init(|| RwLock::new(HashMap::new()))
     }
 
+    fn disabled_apps_store() -> &'static RwLock<Vec<String>> {
+        static APPS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+        APPS.get_or_init(|| RwLock::new(Vec::new()))
+    }
+
     static ENABLED: AtomicBool = AtomicBool::new(true);
+    static HAS_DISABLED_APPS: AtomicBool = AtomicBool::new(false);
+    static LAST_FG_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static LAST_FG_DISABLED: AtomicBool = AtomicBool::new(false);
 
     fn apply_settings(settings: &Settings) {
         if let Ok(mut map) = mapping_store().write() {
@@ -869,6 +880,19 @@ mod windows_app {
                 map.entry(binding.input).or_insert(*binding);
             }
         }
+        let normalized: Vec<String> = settings
+            .disabled_apps
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        HAS_DISABLED_APPS.store(!normalized.is_empty(), Ordering::Relaxed);
+        if let Ok(mut apps) = disabled_apps_store().write() {
+            *apps = normalized;
+        }
+        // Invalidate foreground window cache so updated rules apply immediately.
+        LAST_FG_HWND.store(0, Ordering::Relaxed);
+        LAST_FG_DISABLED.store(false, Ordering::Relaxed);
         ENABLED.store(settings.enabled, Ordering::Relaxed);
     }
 
@@ -927,6 +951,9 @@ mod windows_app {
         capturing: bool,
         picker_open: bool,
         picker_search: String,
+        apps_open: bool,
+        app_input: String,
+        open_windows: Vec<(String, String)>,
         update_receiver: Option<Receiver<Result<UpdateResult, String>>>,
         update_status: Option<String>,
     }
@@ -1087,6 +1114,9 @@ mod windows_app {
                 capturing: false,
                 picker_open: false,
                 picker_search: String::new(),
+                apps_open: false,
+                app_input: String::new(),
+                open_windows: Vec::new(),
                 update_receiver: None,
                 update_status: None,
             }
@@ -1135,8 +1165,25 @@ mod windows_app {
             self.notice.clear();
         }
 
+        fn add_disabled_app(&mut self, value: &str) {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if !self
+                .settings
+                .disabled_apps
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&lower))
+            {
+                self.settings.disabled_apps.push(trimmed.to_string());
+            }
+            self.app_input.clear();
+        }
+
         fn capture_key(&mut self, ctx: &egui::Context) {
-            if !self.capturing && !self.picker_open {
+            if !self.capturing && !self.picker_open && !self.apps_open {
                 return;
             }
             let event_key = ctx.input(|input| {
@@ -1153,9 +1200,10 @@ mod windows_app {
             let Some(key) = event_key else {
                 return;
             };
-            if key == egui::Key::Escape && (self.picker_open || self.capturing) {
+            if key == egui::Key::Escape && (self.picker_open || self.capturing || self.apps_open) {
                 self.capturing = false;
                 self.picker_open = false;
+                self.apps_open = false;
                 return;
             }
             if !self.capturing {
@@ -1748,6 +1796,19 @@ mod windows_app {
                                 .color(text_color),
                         );
                         ui.label(egui::RichText::new("·").color(palette.muted));
+                        let apps_label = if self.settings.disabled_apps.is_empty() {
+                            "Apps".to_string()
+                        } else {
+                            format!("Apps ({})", self.settings.disabled_apps.len())
+                        };
+                        if footer_link_button(ui, &apps_label, palette.muted, palette.text, true)
+                            .clicked()
+                        {
+                            self.capturing = false;
+                            self.picker_open = false;
+                            self.open_windows = list_open_window_exes();
+                            self.apps_open = true;
+                        }
                         if footer_link_button(ui, "Export", palette.muted, palette.text, true)
                             .clicked()
                         {
@@ -1964,6 +2025,210 @@ mod windows_app {
                 self.picker_open = false;
             }
         }
+        fn draw_apps_modal(&mut self, ctx: &egui::Context, palette: &UiPalette) {
+            if !self.apps_open {
+                return;
+            }
+            let mut close_modal = false;
+            let mut add_value: Option<String> = None;
+            let mut remove_idx: Option<usize> = None;
+            let mut refresh_windows = false;
+
+            egui::Area::new(egui::Id::unique("rustspace_apps_backdrop"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    let screen = ctx.content_rect();
+                    let resp = ui.allocate_rect(screen, egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(72));
+                    if resp.clicked() {
+                        close_modal = true;
+                    }
+                });
+
+            egui::Window::new("Disabled apps")
+                .order(egui::Order::Tooltip)
+                .collapsible(false)
+                .resizable(false)
+                .fixed_size(egui::vec2(470.0, 340.0))
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.surface)
+                        .stroke(egui::Stroke::new(1.0, palette.border))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::same(14)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Disabled apps")
+                                .strong()
+                                .size(13.0)
+                                .color(palette.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Esc")
+                                            .size(11.0)
+                                            .color(palette.muted),
+                                    )
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::new(1.0, palette.border))
+                                    .corner_radius(egui::CornerRadius::same(4)),
+                                )
+                                .clicked()
+                            {
+                                close_modal = true;
+                            }
+                        });
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "Shortcuts pause automatically when focused on these apps or window titles.",
+                        )
+                        .size(11.5)
+                        .color(palette.muted),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let input_w = (ui.available_width() - 62.0).max(160.0);
+                        let resp = ui.add_sized(
+                            [input_w, 26.0],
+                            egui::TextEdit::singleline(&mut self.app_input)
+                                .hint_text("e.g. cs2.exe, valorant, Elden Ring"),
+                        );
+                        let enter_pressed = resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let add_btn = egui::Button::new(
+                            egui::RichText::new("Add")
+                                .size(12.0)
+                                .strong()
+                                .color(palette.accent_fg),
+                        )
+                        .fill(palette.accent)
+                        .corner_radius(egui::CornerRadius::same(6));
+                        if ui.add_sized([54.0, 26.0], add_btn).clicked() || enter_pressed {
+                            add_value = Some(self.app_input.clone());
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    egui::ScrollArea::vertical()
+                        .max_height(218.0)
+                        .show(ui, |ui| {
+                            if self.settings.disabled_apps.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("No apps added yet.")
+                                        .size(11.5)
+                                        .color(palette.muted),
+                                );
+                            } else {
+                                for (idx, app) in self.settings.disabled_apps.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(app)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(palette.text),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new("Remove")
+                                                                .size(11.0)
+                                                                .color(palette.error),
+                                                        )
+                                                        .fill(egui::Color32::TRANSPARENT)
+                                                        .stroke(egui::Stroke::NONE),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    remove_idx = Some(idx);
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                            }
+
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Open windows")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(palette.muted),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Refresh")
+                                                .size(11.0)
+                                                .color(palette.muted),
+                                        )
+                                        .fill(egui::Color32::TRANSPARENT)
+                                        .stroke(egui::Stroke::new(1.0, palette.border))
+                                        .corner_radius(egui::CornerRadius::same(4)),
+                                    )
+                                    .clicked()
+                                {
+                                    refresh_windows = true;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            for (exe, title) in &self.open_windows {
+                                let already = self
+                                    .settings
+                                    .disabled_apps
+                                    .iter()
+                                    .any(|s| s.eq_ignore_ascii_case(exe));
+                                let short_title: String = title.chars().take(36).collect();
+                                let btn_label = if title.chars().count() > 36 {
+                                    format!("{exe}  —  {short_title}...")
+                                } else {
+                                    format!("{exe}  —  {short_title}")
+                                };
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(btn_label).size(11.5).color(if already {
+                                        palette.muted
+                                    } else {
+                                        palette.text
+                                    }),
+                                )
+                                .fill(palette.subtle)
+                                .stroke(egui::Stroke::new(1.0, palette.border))
+                                .corner_radius(egui::CornerRadius::same(6));
+                                if ui
+                                    .add_enabled(!already, btn)
+                                    .on_hover_text("Click to add to disabled apps")
+                                    .clicked()
+                                {
+                                    add_value = Some(exe.clone());
+                                }
+                            }
+                        });
+                });
+
+            if let Some(value) = add_value {
+                self.add_disabled_app(&value);
+            }
+            if let Some(idx) = remove_idx {
+                self.settings.disabled_apps.remove(idx);
+            }
+            if refresh_windows {
+                self.open_windows = list_open_window_exes();
+            }
+            if close_modal {
+                self.apps_open = false;
+            }
+        }
     }
 
     impl eframe::App for RustSpaceApp {
@@ -2013,6 +2278,7 @@ mod windows_app {
                 });
 
             self.draw_key_picker_modal(&ctx, &palette);
+            self.draw_apps_modal(&ctx, &palette);
         }
 
         fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -2448,6 +2714,7 @@ mod windows_app {
             l_param: LPARAM,
         ) -> Bool;
         fn GetWindowTextW(hwnd: HWND, string: *mut u16, max_count: i32) -> i32;
+        fn IsWindowVisible(hwnd: HWND) -> Bool;
         fn GetWindowThreadProcessId(hwnd: HWND, process_id: *mut Dword) -> Dword;
         fn MessageBoxW(
             window: *mut c_void,
@@ -2645,6 +2912,106 @@ mod windows_app {
         });
     }
 
+    fn is_foreground_app_disabled() -> bool {
+        if !HAS_DISABLED_APPS.load(Ordering::Relaxed) {
+            return false;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_id = fg as usize;
+        if fg_id == LAST_FG_HWND.load(Ordering::Relaxed) {
+            return LAST_FG_DISABLED.load(Ordering::Relaxed);
+        }
+        let blocked = if fg.is_null() {
+            false
+        } else {
+            let mut title_buf = [0u16; 256];
+            let title_len =
+                unsafe { GetWindowTextW(fg, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+            let title = if title_len > 0 {
+                String::from_utf16_lossy(&title_buf[..title_len as usize])
+            } else {
+                String::new()
+            };
+            let mut pid: Dword = 0;
+            unsafe {
+                GetWindowThreadProcessId(fg, &mut pid);
+            }
+            let exe_name = if pid != 0 {
+                process_exe_lower(pid)
+                    .and_then(|p| p.rsplit(['\\', '/']).next().map(str::to_string))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            disabled_apps_store().read().ok().is_some_and(|apps| {
+                crate::core_logic::matches_disabled_app(&apps, &exe_name, &title)
+            })
+        };
+        let was_blocked = LAST_FG_DISABLED.swap(blocked, Ordering::Relaxed);
+        LAST_FG_HWND.store(fg_id, Ordering::Relaxed);
+        if blocked && !was_blocked {
+            release_all_held_keys();
+        }
+        blocked
+    }
+
+    struct OpenWindowList {
+        self_pid: Dword,
+        seen: HashSet<String>,
+        items: Vec<(String, String)>, // (exe_name, title)
+    }
+
+    unsafe extern "system" fn enum_open_windows_proc(hwnd: HWND, l_param: LPARAM) -> Bool {
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut title_buf = [0u16; 256];
+        let len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+        if len <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+        let mut pid: Dword = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        let list = unsafe { &mut *(l_param as *mut OpenWindowList) };
+        if pid == 0 || pid == list.self_pid {
+            return 1;
+        }
+        let Some(full_path) = process_exe_lower(pid) else {
+            return 1;
+        };
+        let exe_name = full_path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&full_path)
+            .to_string();
+        if exe_name == "rustspace.exe" || exe_name == "applicationframehost.exe" {
+            return 1;
+        }
+        if list.seen.insert(exe_name.clone()) {
+            list.items.push((exe_name, title));
+        }
+        1
+    }
+
+    fn list_open_window_exes() -> Vec<(String, String)> {
+        let mut list = OpenWindowList {
+            self_pid: std::process::id(),
+            seen: HashSet::new(),
+            items: Vec::new(),
+        };
+        unsafe {
+            EnumWindows(
+                enum_open_windows_proc,
+                (&mut list as *mut OpenWindowList) as LPARAM,
+            );
+        }
+        list.items.sort_by(|a, b| a.0.cmp(&b.0));
+        list.items
+    }
+
     unsafe extern "system" fn keyboard_hook(
         code: i32,
         w_param: Wparam,
@@ -2667,7 +3034,7 @@ mod windows_app {
             return unsafe { CallNextHookEx(null_mut(), code, w_param, l_param) };
         }
 
-        let enabled = ENABLED.load(Ordering::Relaxed);
+        let enabled = ENABLED.load(Ordering::Relaxed) && !is_foreground_app_disabled();
         let mut events = Vec::with_capacity(8);
         let swallow = HOOK_STATE.with(|state| {
             state.borrow_mut().handle_key(
@@ -3537,6 +3904,21 @@ mod core_logic {
         }
     }
 
+    pub fn matches_disabled_app(patterns: &[String], exe_name: &str, window_title: &str) -> bool {
+        if patterns.is_empty() {
+            return false;
+        }
+        let exe_lower = exe_name.to_ascii_lowercase();
+        let title_lower = window_title.to_ascii_lowercase();
+        patterns.iter().any(|raw| {
+            let pattern = raw.trim().to_ascii_lowercase();
+            if pattern.is_empty() {
+                return false;
+            }
+            exe_lower.contains(&pattern) || title_lower.contains(&pattern)
+        })
+    }
+
     pub fn sha256_hex(data: &[u8]) -> String {
         const K: [u32; 64] = [
             0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -3620,7 +4002,22 @@ mod core_logic {
 
 #[cfg(test)]
 mod tests {
-    use super::core_logic::{HookState, Modifiers, TapBinding, VK_SPACE, sha256_hex};
+    use super::core_logic::{
+        HookState, Modifiers, TapBinding, VK_SPACE, matches_disabled_app, sha256_hex,
+    };
+
+    #[test]
+    fn disabled_app_matching_checks_exe_and_title() {
+        let patterns = vec!["valorant.exe".to_string(), "elden ring".to_string()];
+        assert!(matches_disabled_app(&patterns, "VALORANT.exe", ""));
+        assert!(matches_disabled_app(&patterns, "game.exe", "ELDEN RING"));
+        assert!(!matches_disabled_app(
+            &patterns,
+            "code.exe",
+            "main.rs - Visual Studio Code"
+        ));
+        assert!(!matches_disabled_app(&[], "valorant.exe", "VALORANT"));
+    }
 
     #[test]
     fn sha256_matches_nist_vectors() {
