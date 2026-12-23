@@ -13,6 +13,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-windows
+  cancel-in-progress: true
+
 jobs:
   installer:
     runs-on: windows-latest
@@ -26,6 +30,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
 
       - name: Build RustSpace
         run: cargo build --release --target x86_64-pc-windows-msvc
